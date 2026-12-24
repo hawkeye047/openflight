@@ -55,6 +55,20 @@ Written by `src/openflight/session_logger.py`.
 | `iwr6843_capture` | IWR6843 L3 dump for a shot. |
 | `kld7_buffer` | K-LD7 frame timing and selected angle metadata (deprecated hardware). |
 
+### Trigger identity
+
+Records about one physical trigger share `(session_uuid, trigger_id)`. `session_start` carries the session's UUID and `trigger_identity_version: 1`. `trigger_id` starts at 1 in each session and only increases. One is allocated for each radar reply the trigger layer reports, in arrival order, including replies that never became a capture.
+
+| Record | Carries |
+| --- | --- |
+| `trigger_event` | Exactly one per `trigger_id`. |
+| `rolling_buffer_capture`, `rejected_capture`, `failed_capture` | At most one per `trigger_id`. A `trigger_id` with an event and no buffer has no saved I/Q. Each also carries `sample_count`, `sample_rate_hz`, `ops243_commanded` and `ops243_readback`. |
+| `shot_detected`, `camera_capture`, `iwr6843_capture` | The `trigger_id` of the swing they belong to. |
+
+`rolling_buffer_capture.ball_timestamp_source` is `strongest_ball_frame`, `closest_speed_frame` or `none`. With `none` the processor found no outbound frame and `ball_timestamp_ms` is `null`.
+
+`radar_settings` is written after `session_start` and whenever the monitor connects. `ops243_commanded` is what this software sent (for example `{"level": 3, "command": "P3"}`). `ops243_readback` is what the radar reported; today it is always `{"available": false, "reason": "readback_not_implemented"}`. The legacy `session_start.config.transmit_power` is unchanged and is neither of these. Records written outside a session, or by an older build, have no `trigger_id`.
+
 A failed write to the session log never stops the capture loop. While writes are failing, `session_end` stats count `write_failures`, the logger prints one `STORAGE ERROR` line, and each published trigger diagnostic carries `storage_error` with the error text until a write succeeds again.
 
 ### Outbound and system

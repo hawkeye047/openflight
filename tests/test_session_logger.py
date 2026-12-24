@@ -229,7 +229,13 @@ class TestLogShot:
         lines = logger.session_path.read_text().strip().split("\n")
         entry = json.loads(lines[-1])
 
-        assert set(entry) == set(shot.to_dict()) | {"ts", "type", "shot_number"}
+        assert set(entry) == set(shot.to_dict()) | {
+            "ts",
+            "type",
+            "shot_number",
+            "session_uuid",
+            "trigger_id",
+        }
         assert entry["type"] == "shot_detected"
         assert entry["spin_rpm"] is None
         assert entry["spin_snr"] == 2.96
@@ -999,3 +1005,260 @@ class TestFailedCaptureWriteAccounting:
         logger = self._start(tmp_path, fail_write=lambda line: '"type": "error"' in line)
         with pytest.raises(OSError):
             logger.log_error("boom")
+
+
+class TestTriggerIdentity:
+    """(session_uuid, trigger_id) on every record of one physical trigger."""
+
+    @staticmethod
+    def _read(path):
+        return [json.loads(line) for line in path.read_text().strip().split("\n")]
+
+    def test_ids_start_at_one_and_restart_with_a_new_uuid_each_session(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        assert logger.next_trigger_id() is None
+
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        first_uuid = logger.session_uuid
+        assert [logger.next_trigger_id() for _ in range(3)] == [1, 2, 3]
+        first_path = logger.session_path
+        logger.end_session()
+        assert logger.next_trigger_id() is None
+        start = self._read(first_path)[0]
+
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        assert logger.session_uuid != first_uuid
+        assert logger.next_trigger_id() == 1
+        assert start["session_uuid"] == first_uuid
+        assert start["trigger_identity_version"] == 1
+        assert first_uuid == first_uuid.lower() and len(first_uuid) == 36
+
+    def test_ids_are_unique_under_concurrent_allocation(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        seen = []
+
+        def take():
+            for _ in range(200):
+                seen.append(logger.next_trigger_id())
+
+        threads = [threading.Thread(target=take) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert sorted(seen) == list(range(1, 1601))
+
+    def test_every_identified_record_carries_the_session_uuid_and_its_trigger_id(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        iq = {"i_samples": [2048] * 4, "q_samples": [2048] * 4}
+        timing = {"sample_time": 1.0, "trigger_time": 1.1}
+
+        logger.log_rolling_buffer_capture(
+            shot_number=1, trigger_id=1, sample_rate_hz=30000, ball_speed_mph=150.0, **iq, **timing
+        )
+        logger.log_trigger_event(
+            trigger_type="sound", accepted=True, reason="accepted", trigger_id=1
+        )
+        logger.log_rejected_capture(
+            trigger_type="sound",
+            reason="no_outbound_speed",
+            trigger_id=2,
+            sample_rate_hz=30000,
+            **iq,
+            **timing,
+        )
+        logger.log_trigger_event(
+            trigger_type="sound", accepted=False, reason="no_outbound_speed", trigger_id=2
+        )
+        logger.log_failed_capture(
+            trigger_type="sound",
+            reason="processing_failed",
+            trigger_id=3,
+            sample_rate_hz=30000,
+            **iq,
+            **timing,
+        )
+        logger.log_camera_capture(
+            shot_number=1,
+            shot_timestamp=None,
+            trigger_timestamp=None,
+            capture_path=None,
+            metadata=None,
+            capture_error=None,
+            trigger_id=1,
+        )
+        path = logger.session_path
+        uuid_ = logger.session_uuid
+        logger.end_session()
+
+        entries = self._read(path)
+        identified = [e for e in entries if "trigger_id" in e]
+        assert [(e["type"], e["trigger_id"]) for e in identified] == [
+            ("rolling_buffer_capture", 1),
+            ("trigger_event", 1),
+            ("rejected_capture", 2),
+            ("trigger_event", 2),
+            ("failed_capture", 3),
+            ("camera_capture", 1),
+        ]
+        assert all(e["session_uuid"] == uuid_ for e in identified)
+        assert entries[0]["session_uuid"] == entries[-1]["session_uuid"] == uuid_
+        buffers = [e for e in entries if "i_samples" in e]
+        assert all(e["sample_rate_hz"] == 30000 and e["sample_count"] == 4 for e in buffers)
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            ("strongest_ball_frame", 57.6),
+            ("closest_speed_frame", 57.6),
+            ("none", None),
+            (None, 57.6),
+        ],
+    )
+    def test_unknown_ball_time_is_written_as_null_with_its_source(self, tmp_path, source, expected):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+
+        logger.log_rolling_buffer_capture(
+            shot_number=1,
+            sample_time=1.0,
+            trigger_time=1.1,
+            i_samples=[2048],
+            q_samples=[2048],
+            ball_timestamp_ms=57.6,
+            ball_timestamp_source=source,
+        )
+
+        entry = self._read(logger.session_path)[-1]
+        assert entry["ball_timestamp_ms"] == expected
+        assert entry["ball_timestamp_source"] == source
+
+    def test_commanded_and_readback_settings_are_kept_apart(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        commanded = {
+            "available": True,
+            "transmit_power": {"level": 3, "command": "P3"},
+            "sample_rate_hz": 30000,
+        }
+        readback = {
+            "available": False,
+            "transmit_power": None,
+            "reason": "readback_not_implemented",
+        }
+        logger.set_ops243_settings(commanded, readback)  # before the session: replayed at start
+        logger.start_session(
+            mode="rolling-buffer", trigger_type="sound", config={"transmit_power": 0}
+        )
+        logger.log_failed_capture(
+            trigger_type="sound",
+            reason="processing_failed",
+            sample_time=1.0,
+            trigger_time=1.1,
+            i_samples=[2048],
+            q_samples=[2048],
+        )
+
+        entries = self._read(logger.session_path)
+        assert [e["type"] for e in entries] == ["session_start", "radar_settings", "failed_capture"]
+        assert entries[0]["config"] == {"transmit_power": 0}  # legacy field untouched
+        for entry in entries[1:]:
+            assert entry["ops243_commanded"] == commanded
+            assert entry["ops243_readback"] == readback
+
+    def test_missing_settings_evidence_says_so(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        logger.log_failed_capture(
+            trigger_type="sound",
+            reason="processing_failed",
+            sample_time=1.0,
+            trigger_time=1.1,
+            i_samples=[2048],
+            q_samples=[2048],
+        )
+
+        entry = self._read(logger.session_path)[-1]
+        assert entry["ops243_commanded"] == {"available": False, "reason": "not_recorded"}
+        assert entry["ops243_readback"] == {"available": False, "reason": "not_recorded"}
+
+
+class TestTriggerIdentityFixtures:
+    """The synthetic fixtures obey the identity rules they document."""
+
+    @staticmethod
+    def _generate(tmp_path, monkeypatch):
+        import importlib.util
+        from pathlib import Path
+
+        from openflight.rolling_buffer import monitor as monitor_module
+
+        script = (
+            Path(__file__).resolve().parents[1]
+            / "scripts"
+            / "analysis"
+            / "make_trigger_identity_fixtures.py"
+        )
+        spec = importlib.util.spec_from_file_location("make_trigger_identity_fixtures", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        # The script replaces these module globals; restore them afterwards.
+        monkeypatch.setattr(monitor_module, "get_session_logger", monitor_module.get_session_logger)
+        monkeypatch.setattr(
+            session_logger_module, "get_session_logger", session_logger_module.get_session_logger
+        )
+        monkeypatch.setattr(monitor_module.time, "sleep", monitor_module.time.sleep)
+        module.main(tmp_path)
+        return {
+            path.name: [json.loads(line) for line in path.read_text().splitlines()]
+            for path in sorted(tmp_path.glob("*.jsonl"))
+        }
+
+    def test_one_event_and_at_most_one_buffer_per_trigger(self, tmp_path, monkeypatch):
+        files = self._generate(tmp_path, monkeypatch)
+        buffers = ("rolling_buffer_capture", "rejected_capture", "failed_capture")
+
+        entries = files["all_outcomes.jsonl"]
+        uuids = {e["session_uuid"] for e in entries if "session_uuid" in e}
+        assert len(uuids) == 1
+        events = [e for e in entries if e["type"] == "trigger_event"]
+        assert [e["trigger_id"] for e in events] == list(range(1, 11))
+        per_id = {}
+        for entry in entries:
+            if entry["type"] in buffers:
+                per_id.setdefault(entry["trigger_id"], []).append(entry)
+        assert all(len(found) == 1 for found in per_id.values())
+        assert sorted(set(range(1, 11)) - set(per_id)) == [3, 8, 9]  # no saved I/Q
+        for trigger_id, (buffer,) in per_id.items():
+            event = next(e for e in events if e["trigger_id"] == trigger_id)
+            assert buffer["sample_count"] == len(buffer["i_samples"]) == 4096
+            assert buffer["sample_rate_hz"] == 30000
+            assert buffer["ops243_commanded"]["transmit_power"] == {"level": 3, "command": "P3"}
+            assert buffer["ops243_readback"]["available"] is False
+            if buffer["type"] == "rolling_buffer_capture":
+                assert event["accepted"] is True
+            else:
+                assert (event["accepted"], event["reason"]) == (False, buffer["reason"])
+        unknown = per_id[2][0]
+        assert unknown["ball_timestamp_ms"] is None
+        assert unknown["ball_timestamp_source"] == "none"
+        shots = [e["trigger_id"] for e in entries if e["type"] == "shot_detected"]
+        assert shots == [1, 2, 9, 10]
+        stats = entries[-1]["stats"]
+        assert stats["failed_captures_logged"] == 3
+        assert stats["failed_captures_write_failed"] == 1
+
+    def test_split_blocks_keep_the_header_and_do_not_share_ids(self, tmp_path, monkeypatch):
+        files = self._generate(tmp_path, monkeypatch)
+        block_a, block_b = files["split_block_a.jsonl"], files["split_block_b.jsonl"]
+
+        assert block_a[0]["type"] == block_b[0]["type"] == "session_start"
+        assert block_a[0]["session_uuid"] == block_b[0]["session_uuid"]
+        ids_a = {e["trigger_id"] for e in block_a if "trigger_id" in e}
+        ids_b = {e["trigger_id"] for e in block_b if "trigger_id" in e}
+        assert ids_a == {1, 2, 3, 4, 5} and ids_b == {6, 7, 8, 9, 10}
+        other = files["second_session.jsonl"]
+        assert other[0]["session_uuid"] != block_a[0]["session_uuid"]
+        assert {e["trigger_id"] for e in other if "trigger_id" in e} == {1, 2, 3}

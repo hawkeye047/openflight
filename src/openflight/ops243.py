@@ -233,6 +233,9 @@ class OPS243Radar:
             negotiate_baud: Force baud negotiation on/off. Default None
                 means "negotiate iff the port is a raw UART".
         """
+        # Last transmit power this software commanded, or None. See
+        # set_transmit_power: a command is not a readback.
+        self.commanded_transmit_power: Optional[dict] = None
         self.port = port
         self.baud = baud
         self.uart_baud = uart_baud
@@ -991,6 +994,9 @@ class OPS243Radar:
         if level < 0 or level > 7:
             raise ValueError("Power level must be 0-7")
         self._send_command(f"P{level}")
+        # What this software sent. Not proof of the radar's state: nothing
+        # here reads the setting back.
+        self.commanded_transmit_power = {"level": level, "command": f"P{level}"}
 
     def enable_peak_averaging(self, enabled: bool = True):
         """

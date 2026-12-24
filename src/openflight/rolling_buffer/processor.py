@@ -1859,10 +1859,13 @@ class RollingBufferProcessor:
         ]
         if ball_candidates:
             ball_reading = max(ball_candidates, key=lambda r: r.magnitude)
+            ball_timestamp_source = "strongest_ball_frame"
         elif outbound:
             # Fallback: closest speed to standard result
             ball_reading = min(outbound, key=lambda r: abs(r.speed_mph - ball_speed_mph))
+            ball_timestamp_source = "closest_speed_frame"
         else:
+            ball_timestamp_source = "none"
             # No outbound readings in overlapping timeline at all —
             # use midpoint of capture as best-guess timestamp
             ball_reading = None
@@ -1977,6 +1980,7 @@ class RollingBufferProcessor:
             timeline=timeline,
             ball_speed_mph=ball_speed_mph,
             ball_timestamp_ms=ball_timestamp_ms,
+            ball_timestamp_source=ball_timestamp_source,
             club_speed_mph=club_speed_mph,
             club_timestamp_ms=club_timestamp_ms,
             spin=spin,

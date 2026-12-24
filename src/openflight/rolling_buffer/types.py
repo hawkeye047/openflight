@@ -357,6 +357,11 @@ class ProcessedCapture:
     spin: Optional[SpinResult] = None
     capture: Optional[IQCapture] = None
     impact: Optional[ImpactEstimate] = None
+    # How ball_timestamp_ms was obtained: "strongest_ball_frame" (strongest
+    # frame at the ball speed), "closest_speed_frame" (nearest-speed outbound
+    # frame) or "none" (no outbound frame; the value is a mid-buffer
+    # placeholder that processing still uses but that is not a measurement).
+    ball_timestamp_source: Optional[str] = None
 
     @property
     def impact_timestamp_ms(self) -> Optional[float]:
