@@ -443,6 +443,11 @@ class RollingBufferMonitor:
         except Exception:
             logger.warning("[MONITOR] Trigger event logging failed", exc_info=True)
 
+        # Tell the operator when captures are not reaching the disk.
+        storage_error = getattr(get_session_logger(), "storage_error", None)
+        if isinstance(storage_error, str):
+            event["storage_error"] = storage_error
+
         try:
             if self._diagnostic_callback:
                 self._diagnostic_callback(event)
@@ -509,12 +514,49 @@ class RollingBufferMonitor:
         except Exception:
             logger.warning("[MONITOR] Rejected capture logging failed", exc_info=True)
 
+    def _log_failed_capture(
+        self,
+        reason: str,
+        capture: IQCapture,
+        ball_speed_mph: Optional[float] = None,
+    ):
+        """Keep the I/Q of a triggered capture that produced no shot (never raises).
+
+        Without this, the captures most likely to be saturated or malformed
+        leave only a ``trigger_event`` behind and cannot be audited offline.
+        """
+        try:
+            session_logger = get_session_logger()
+            if session_logger:
+                session_logger.log_failed_capture(
+                    trigger_type=self.trigger_type,
+                    reason=reason,
+                    sample_time=capture.sample_time,
+                    trigger_time=capture.trigger_time,
+                    i_samples=capture.i_samples,
+                    q_samples=capture.q_samples,
+                    sample_rate_hz=self.sample_rate_ksps * 1000,
+                    ball_speed_mph=ball_speed_mph,
+                    first_byte_timestamp=capture.first_byte_timestamp,
+                    trigger_timestamp=capture.trigger_timestamp,
+                    trigger_timestamp_source=capture.trigger_timestamp_source,
+                    clock_sync_offset_s=capture.clock_sync_offset_s,
+                )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning("[MONITOR] Failed capture logging failed", exc_info=True)
+
     def _capture_loop(self):
         """Main capture loop - wait for trigger, process, emit shot."""
         while self._running:
             capture = None
             trigger_diagnostic = {}
             trigger_event_recorded = False
+            # Each capture's I/Q is written to the session log exactly once:
+            # as a shot, or as a failed capture.
+            capture_logged = False
+            # (accepted, reason, event fields) once this capture's outcome is
+            # fixed. A later error reports that outcome, never a new one.
+            outcome = None
             trigger_latency_ms = 0.0
             try:
                 trigger_start = time.time()
@@ -571,6 +613,13 @@ class RollingBufferMonitor:
                 if processed is None:
                     self._notify_processing("failed")
                     logger.warning("[MONITOR] Failed to process capture")
+                    capture_logged = True
+                    outcome = (
+                        False,
+                        "processing_failed",
+                        {"timestamp": capture.trigger_time, "latency_ms": trigger_latency_ms},
+                    )
+                    self._log_failed_capture("processing_failed", capture)
                     self._record_trigger_event(
                         trigger_diagnostic,
                         accepted=False,
@@ -623,109 +672,92 @@ class RollingBufferMonitor:
                             else "N/A",
                         )
 
-                    # Log raw I/Q data and trigger events to session logger
-                    session_logger = get_session_logger()
-                    if session_logger:
-                        # Log raw I/Q data for offline analysis
-                        session_logger.log_rolling_buffer_capture(
-                            shot_number=shot.shot_number,
-                            sample_time=capture.sample_time,
-                            trigger_time=capture.trigger_time,
-                            i_samples=capture.i_samples,
-                            q_samples=capture.q_samples,
-                            ball_speed_mph=shot.ball_speed_mph,
-                            club_speed_mph=shot.club_speed_mph,
-                            ball_timestamp_ms=processed.ball_timestamp_ms,
-                            club_timestamp_ms=processed.club_timestamp_ms,
-                            impact_timestamp_ms=processed.impact_timestamp_ms,
-                            impact_source=processed.impact_source,
-                            impact_reason=(processed.impact.reason if processed.impact else None),
-                            impact_speed_delta_mph=(
-                                processed.impact.speed_delta_mph if processed.impact else None
-                            ),
-                            impact_transition_gap_ms=(
-                                processed.impact.transition_gap_ms if processed.impact else None
-                            ),
-                            impact_last_club_speed_mph=(
-                                processed.impact.last_club_speed_mph if processed.impact else None
-                            ),
-                            impact_last_club_timestamp_ms=(
-                                processed.impact.last_club_timestamp_ms
-                                if processed.impact
-                                else None
-                            ),
-                            impact_last_club_center_ms=(
-                                processed.impact.last_club_center_ms if processed.impact else None
-                            ),
-                            impact_first_ball_speed_mph=(
-                                processed.impact.first_ball_speed_mph if processed.impact else None
-                            ),
-                            impact_first_ball_timestamp_ms=(
-                                processed.impact.first_ball_timestamp_ms
-                                if processed.impact
-                                else None
-                            ),
-                            impact_first_ball_center_ms=(
-                                processed.impact.first_ball_center_ms if processed.impact else None
-                            ),
-                            impact_min_transition_delta_mph=(
-                                processed.impact.min_transition_delta_mph
-                                if processed.impact
-                                else None
-                            ),
-                            trigger_latency_ms=trigger_latency_ms,
-                            first_byte_timestamp=capture.first_byte_timestamp,
-                            trigger_timestamp=capture.trigger_timestamp,
-                            trigger_timestamp_source=capture.trigger_timestamp_source,
-                            clock_sync_offset_s=capture.clock_sync_offset_s,
-                            post_trigger_duration_ms=capture.post_trigger_duration_ms,
-                            smash_factor=processed.smash_factor,
-                            spin_rpm=processed.spin.spin_rpm if processed.spin else None,
-                            spin_confidence=processed.spin.confidence if processed.spin else None,
-                            spin_method=processed.spin.method if processed.spin else None,
-                            spin_quality=processed.spin.quality if processed.spin else None,
-                            spin_multipath_fade_hz=(
-                                processed.spin.multipath_fade_hz if processed.spin else None
-                            ),
-                            spin_snr=processed.spin.snr if processed.spin else None,
-                            spin_modulation_depth=(
-                                processed.spin.modulation_depth if processed.spin else None
-                            ),
-                            spin_peak_freq_hz=(
-                                processed.spin.peak_freq_hz if processed.spin else None
-                            ),
-                            spin_seam_cycles=(
-                                processed.spin.seam_cycles if processed.spin else None
-                            ),
-                            spin_at_lower_rail=(
-                                processed.spin.at_lower_rail if processed.spin else None
-                            ),
-                            spin_at_upper_rail=(
-                                processed.spin.at_upper_rail if processed.spin else None
-                            ),
-                            spin_candidates=(
-                                [candidate.to_dict() for candidate in processed.spin.candidates]
-                                if processed.spin
-                                else None
-                            ),
-                            spin_phase_method=(
-                                processed.spin.phase_method if processed.spin else None
-                            ),
-                            spin_phase_rpm=(processed.spin.phase_rpm if processed.spin else None),
-                            spin_phase_snr=(processed.spin.phase_snr if processed.spin else None),
-                            spin_phase_agreement_pct=(
-                                processed.spin.phase_agreement_pct if processed.spin else None
-                            ),
-                            spin_phase_confirmed=(
-                                processed.spin.phase_confirmed if processed.spin else False
-                            ),
-                            spin_rejection_reason=shot.spin_rejection_reason,
-                        )
-
-                    self._record_trigger_event(
-                        trigger_diagnostic,
-                        accepted=True,
-                        reason="accepted",
+                    # Build both records in full before writing either, so an
+                    # error while assembling one cannot leave the log holding
+                    # a shot buffer whose trigger event says something else.
+                    capture_record = dict(  # pylint: disable=use-dict-literal
+                        shot_number=shot.shot_number,
+                        sample_time=capture.sample_time,
+                        trigger_time=capture.trigger_time,
+                        i_samples=capture.i_samples,
+                        q_samples=capture.q_samples,
+                        ball_speed_mph=shot.ball_speed_mph,
+                        club_speed_mph=shot.club_speed_mph,
+                        ball_timestamp_ms=processed.ball_timestamp_ms,
+                        club_timestamp_ms=processed.club_timestamp_ms,
+                        impact_timestamp_ms=processed.impact_timestamp_ms,
+                        impact_source=processed.impact_source,
+                        impact_reason=(processed.impact.reason if processed.impact else None),
+                        impact_speed_delta_mph=(
+                            processed.impact.speed_delta_mph if processed.impact else None
+                        ),
+                        impact_transition_gap_ms=(
+                            processed.impact.transition_gap_ms if processed.impact else None
+                        ),
+                        impact_last_club_speed_mph=(
+                            processed.impact.last_club_speed_mph if processed.impact else None
+                        ),
+                        impact_last_club_timestamp_ms=(
+                            processed.impact.last_club_timestamp_ms if processed.impact else None
+                        ),
+                        impact_last_club_center_ms=(
+                            processed.impact.last_club_center_ms if processed.impact else None
+                        ),
+                        impact_first_ball_speed_mph=(
+                            processed.impact.first_ball_speed_mph if processed.impact else None
+                        ),
+                        impact_first_ball_timestamp_ms=(
+                            processed.impact.first_ball_timestamp_ms if processed.impact else None
+                        ),
+                        impact_first_ball_center_ms=(
+                            processed.impact.first_ball_center_ms if processed.impact else None
+                        ),
+                        impact_min_transition_delta_mph=(
+                            processed.impact.min_transition_delta_mph if processed.impact else None
+                        ),
+                        trigger_latency_ms=trigger_latency_ms,
+                        first_byte_timestamp=capture.first_byte_timestamp,
+                        trigger_timestamp=capture.trigger_timestamp,
+                        trigger_timestamp_source=capture.trigger_timestamp_source,
+                        clock_sync_offset_s=capture.clock_sync_offset_s,
+                        post_trigger_duration_ms=capture.post_trigger_duration_ms,
+                        smash_factor=processed.smash_factor,
+                        spin_rpm=processed.spin.spin_rpm if processed.spin else None,
+                        spin_confidence=processed.spin.confidence if processed.spin else None,
+                        spin_method=processed.spin.method if processed.spin else None,
+                        spin_quality=processed.spin.quality if processed.spin else None,
+                        spin_multipath_fade_hz=(
+                            processed.spin.multipath_fade_hz if processed.spin else None
+                        ),
+                        spin_snr=processed.spin.snr if processed.spin else None,
+                        spin_modulation_depth=(
+                            processed.spin.modulation_depth if processed.spin else None
+                        ),
+                        spin_peak_freq_hz=(processed.spin.peak_freq_hz if processed.spin else None),
+                        spin_seam_cycles=(processed.spin.seam_cycles if processed.spin else None),
+                        spin_at_lower_rail=(
+                            processed.spin.at_lower_rail if processed.spin else None
+                        ),
+                        spin_at_upper_rail=(
+                            processed.spin.at_upper_rail if processed.spin else None
+                        ),
+                        spin_candidates=(
+                            [candidate.to_dict() for candidate in processed.spin.candidates]
+                            if processed.spin
+                            else None
+                        ),
+                        spin_phase_method=(processed.spin.phase_method if processed.spin else None),
+                        spin_phase_rpm=(processed.spin.phase_rpm if processed.spin else None),
+                        spin_phase_snr=(processed.spin.phase_snr if processed.spin else None),
+                        spin_phase_agreement_pct=(
+                            processed.spin.phase_agreement_pct if processed.spin else None
+                        ),
+                        spin_phase_confirmed=(
+                            processed.spin.phase_confirmed if processed.spin else False
+                        ),
+                        spin_rejection_reason=shot.spin_rejection_reason,
+                    )
+                    accepted_event = dict(  # pylint: disable=use-dict-literal
                         # Correlation key used when the slower IWR6843 result
                         # enriches this same UI history row.
                         timestamp=shot.timestamp.isoformat(),
@@ -748,6 +780,22 @@ class RollingBufferMonitor:
                         spin_phase_agreement_pct=shot.spin_phase_agreement_pct,
                         spin_phase_confirmed=shot.spin_phase_confirmed,
                         carry_yards=shot.estimated_carry_yards,
+                    )
+
+                    # Log raw I/Q data and trigger events to session logger
+                    capture_logged = True
+                    outcome = (True, "accepted", accepted_event)
+                    try:
+                        session_logger = get_session_logger()
+                        if session_logger:
+                            session_logger.log_rolling_buffer_capture(**capture_record)
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        # A storage error must not turn a real shot into a
+                        # processing error or stop it reaching the player.
+                        logger.error("[MONITOR] Shot capture logging failed", exc_info=True)
+
+                    self._record_trigger_event(
+                        trigger_diagnostic, accepted=True, reason="accepted", **accepted_event
                     )
                     trigger_event_recorded = True
 
@@ -776,14 +824,29 @@ class RollingBufferMonitor:
                         "[MONITOR] Shot validation failed: ball=%.1f mph (min 15 mph)",
                         processed.ball_speed_mph if processed else 0,
                     )
+                    rejected_speed = processed.ball_speed_mph
+                    try:
+                        # Optional detail. Its absence must not change the outcome.
+                        timeline_detail = self._timeline_diagnostic(processed.timeline)
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        logger.warning("[MONITOR] Timeline summary unavailable", exc_info=True)
+                        timeline_detail = {}
+                    validation_event = {
+                        "timestamp": datetime.now().isoformat(),
+                        "latency_ms": trigger_latency_ms,
+                        **timeline_detail,
+                        "ball_speed_mph": rejected_speed,
+                    }
+                    capture_logged = True
+                    outcome = (False, "shot_validation_failed", validation_event)
+                    self._log_failed_capture(
+                        "shot_validation_failed", capture, ball_speed_mph=rejected_speed
+                    )
                     self._record_trigger_event(
                         trigger_diagnostic,
                         accepted=False,
                         reason="shot_validation_failed",
-                        timestamp=datetime.now().isoformat(),
-                        latency_ms=trigger_latency_ms,
-                        **self._timeline_diagnostic(processed.timeline),
-                        ball_speed_mph=processed.ball_speed_mph,
+                        **validation_event,
                     )
                     trigger_event_recorded = True
 
@@ -793,20 +856,29 @@ class RollingBufferMonitor:
             except Exception as e:
                 self._notify_processing("failed")
                 logger.error("[MONITOR] Capture loop error: %s", e, exc_info=True)
+                if capture is not None and not capture_logged:
+                    self._log_failed_capture("processing_error", capture)
                 if capture is not None and not trigger_event_recorded:
-                    self._record_trigger_event(
-                        trigger_diagnostic,
-                        accepted=False,
-                        reason="processing_error",
-                        timestamp=capture.trigger_time,
-                        latency_ms=trigger_latency_ms,
+                    # If this capture's outcome was already fixed and its
+                    # buffer written, the event must carry that same outcome.
+                    accepted, reason, fields = outcome or (
+                        False,
+                        "processing_error",
+                        {"timestamp": capture.trigger_time, "latency_ms": trigger_latency_ms},
                     )
-                log_session_error(
-                    "Rolling buffer capture loop error",
-                    component="rolling_buffer_monitor",
-                    context={"trigger_type": self.trigger_type},
-                    exc=e,
-                )
+                    self._record_trigger_event(
+                        trigger_diagnostic, accepted=accepted, reason=reason, **fields
+                    )
+                try:
+                    log_session_error(
+                        "Rolling buffer capture loop error",
+                        component="rolling_buffer_monitor",
+                        context={"trigger_type": self.trigger_type},
+                        exc=e,
+                    )
+                except Exception:  # pylint: disable=broad-exception-caught
+                    # A dead disk must not also stop the capture loop.
+                    logger.error("[MONITOR] Session error logging failed", exc_info=True)
                 time.sleep(1.0)
 
     def _create_shot(self, processed: ProcessedCapture) -> Optional[Shot]:

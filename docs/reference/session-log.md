@@ -50,9 +50,12 @@ Written by `src/openflight/session_logger.py`.
 | `trigger_event` | Trigger accepted or rejected, with latency. |
 | `rolling_buffer_capture` | Raw OPS243 I/Q samples — 4,096 each. |
 | `rejected_capture` | Raw OPS243 I/Q of a trigger rejected as not a shot (`reason` as in its `trigger_event`, which it precedes). At most 200 per session; `session_end` stats count `rejected_captures_logged` and `rejected_captures_skipped`. |
+| `failed_capture` | Raw OPS243 I/Q of an accepted trigger whose processing produced no shot. `reason` matches its `trigger_event` (`processing_failed`, `shot_validation_failed` or `processing_error`), which it precedes. Written once per such capture with no per-session cap, so a saturation or signal audit never loses the captures most likely to matter. Carries `sample_count`, `sample_rate_hz` and the host trigger timing; `ball_speed_mph` is the processor's rejected value, never a shot speed. `failed_index` numbers attempts, so a gap marks a buffer whose write did not succeed. `session_end` stats count `failed_captures_logged` (write and flush both confirmed), `failed_captures_write_failed` (not in the file) and `failed_captures_write_uncertain` (written, flush failed, never retried). If a later error interrupts the same capture, its `trigger_event` still carries the reason already written here. |
 | `camera_capture` | High-speed camera clip metadata and its correlated shot. |
 | `iwr6843_capture` | IWR6843 L3 dump for a shot. |
 | `kld7_buffer` | K-LD7 frame timing and selected angle metadata (deprecated hardware). |
+
+A failed write to the session log never stops the capture loop. While writes are failing, `session_end` stats count `write_failures`, the logger prints one `STORAGE ERROR` line, and each published trigger diagnostic carries `storage_error` with the error text until a write succeeds again.
 
 ### Outbound and system
 

@@ -60,6 +60,7 @@ class SessionLogger:
     - config_change: Radar configuration changed
     - error: Processing failures (component, context, optional exception metadata)
     - rejected_capture: Raw OPS I/Q of a trigger rejected as not a shot
+    - failed_capture: Raw OPS I/Q of an accepted trigger that produced no shot
     """
 
     DEFAULT_LOG_DIR = Path.home() / "openflight_sessions"
@@ -92,6 +93,10 @@ class SessionLogger:
         # large entries' writes interleave (corrupting the JSONL replay
         # corpus) and a write can race end_session() closing the file.
         self._write_lock = threading.Lock()
+
+        # Text of the most recent session-log write error, or None while
+        # writes are succeeding. Callers read it to tell the operator.
+        self.storage_error: Optional[str] = None
 
         # Counters for session summary
         self._stats = {
@@ -281,16 +286,44 @@ class SessionLogger:
         is serialized outside the lock to keep the critical section to the
         write+flush.
         """
+        status, error = self._try_write_entry(entry_type, data)
+        if error is not None:
+            raise error
+        return status
+
+    def _try_write_entry(self, entry_type: str, data: Dict[str, Any]):
+        """Write one entry and say what is known about it, without raising.
+
+        Returns ``(status, error)``. ``written`` means write and flush both
+        returned. ``closed`` means there is no open session file. ``failed``
+        means the write itself raised, so the line is not in the file.
+        ``uncertain`` means the write returned and the flush raised, so the
+        line may or may not reach the disk. Nothing is retried: repeating an
+        uncertain write could put the same record in the file twice.
+        """
         if not self._session_file:
-            return
+            return "closed", None
 
         line = json.dumps({"ts": datetime.now().isoformat(), "type": entry_type, **data}) + "\n"
 
         with self._write_lock:
             if not self._session_file:
-                return
-            self._session_file.write(line)
-            self._session_file.flush()
+                return "closed", None
+            status = "failed"
+            try:
+                self._session_file.write(line)
+                status = "uncertain"
+                self._session_file.flush()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                self._stats["write_failures"] = self._stats.get("write_failures", 0) + 1
+                if self.storage_error is None:
+                    print(f"[SESSION] STORAGE ERROR: session log write {status}: {exc}")
+                self.storage_error = f"{type(exc).__name__}: {exc}"
+                return status, exc
+            if self.storage_error is not None:
+                print("[SESSION] Storage recovered: session log writes are succeeding again")
+                self.storage_error = None
+            return "written", None
 
     def log_shot(
         self,
@@ -592,6 +625,76 @@ class SessionLogger:
                 "response_bytes": response_bytes,
             },
         )
+
+    def log_failed_capture(
+        self,
+        trigger_type: str,
+        reason: str,
+        sample_time: float,
+        trigger_time: float,
+        i_samples: List[int],
+        q_samples: List[int],
+        sample_rate_hz: Optional[int] = None,
+        ball_speed_mph: Optional[float] = None,
+        first_byte_timestamp: Optional[float] = None,
+        trigger_timestamp: Optional[float] = None,
+        trigger_timestamp_source: Optional[str] = None,
+        clock_sync_offset_s: Optional[float] = None,
+    ):
+        """Log the raw I/Q of an accepted trigger whose processing produced no shot.
+
+        ``reason`` is the same string as the matching ``trigger_event``:
+        ``processing_failed``, ``shot_validation_failed`` or ``processing_error``.
+        Its own entry type, so readers of ``rolling_buffer_capture`` never take
+        it for a shot and readers of ``rejected_capture`` never take it for a
+        trigger-stage rejection. Not subject to ``MAX_REJECTED_CAPTURES``: a
+        capture that fails processing is the one a saturation or signal audit
+        most needs, so every one is kept. ``ball_speed_mph`` is the processor's
+        value when validation rejected it; it is never a reported shot speed.
+
+        Never raises on a storage error. Returns ``written``, ``failed``,
+        ``uncertain``, ``closed`` or ``disabled``. ``session_end`` stats count
+        ``failed_captures_logged`` (confirmed writes only),
+        ``failed_captures_write_failed`` and ``failed_captures_write_uncertain``.
+        """
+        if not self.enabled:
+            return "disabled"
+
+        # failed_index numbers attempts, so a gap in the file marks a capture
+        # whose write did not succeed. Only confirmed writes count as logged.
+        attempt = (
+            sum(self._stats.get(key, 0) for key in set(self._FAILED_CAPTURE_COUNTERS.values())) + 1
+        )
+        status, _error = self._try_write_entry(
+            "failed_capture",
+            {
+                "failed_index": attempt,
+                "trigger_type": trigger_type,
+                "reason": reason,
+                "sample_time": sample_time,
+                "trigger_time": trigger_time,
+                "trigger_offset_ms": (trigger_time - sample_time) * 1000,
+                "sample_count": len(i_samples),
+                "sample_rate_hz": sample_rate_hz,
+                "i_samples": i_samples,
+                "q_samples": q_samples,
+                "ball_speed_mph": ball_speed_mph,
+                "first_byte_timestamp": first_byte_timestamp,
+                "trigger_timestamp": trigger_timestamp,
+                "trigger_timestamp_source": trigger_timestamp_source,
+                "clock_sync_offset_s": clock_sync_offset_s,
+            },
+        )
+        counter = self._FAILED_CAPTURE_COUNTERS[status]
+        self._stats[counter] = self._stats.get(counter, 0) + 1
+        return status
+
+    _FAILED_CAPTURE_COUNTERS = {
+        "written": "failed_captures_logged",
+        "failed": "failed_captures_write_failed",
+        "closed": "failed_captures_write_failed",
+        "uncertain": "failed_captures_write_uncertain",
+    }
 
     def log_rolling_buffer_capture(
         self,
