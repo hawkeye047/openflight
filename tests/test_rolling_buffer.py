@@ -3924,3 +3924,113 @@ class TestCaptureAndEventAgreeInTheFile(TestFailedCaptureLogging):
         assert [(e["accepted"], e["reason"]) for e in events] == [(False, "processing_failed")]
         assert stats.get("failed_captures_logged", 0) == 0
         assert stats["failed_captures_write_failed"] == 1
+
+
+class TestPersistentStorageFailure:
+    """A disk that rejects every write must not stop the capture loop."""
+
+    @staticmethod
+    def _drive(monkeypatch, tmp_path, *, fail, processor_result, captures=3):
+        from openflight.rolling_buffer import RollingBufferMonitor, monitor as monitor_module
+        from openflight.session_logger import SessionLogger
+
+        session_logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        session_logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        real = session_logger._session_file
+        state = {"failing": True}
+
+        class Disk:
+            def write(self, line):
+                if state["failing"] and fail(line):
+                    raise OSError(28, "No space left on device")
+                return real.write(line)
+
+            flush = staticmethod(real.flush)
+            close = staticmethod(real.close)
+
+        session_logger._session_file = Disk()
+        monitor = RollingBufferMonitor(port=None, trigger_type="sound")
+
+        class Trigger:
+            calls = 0
+
+            def wait_for_trigger(self, **_kwargs):
+                self.calls += 1
+                if self.calls <= captures:
+                    return IQCapture(
+                        sample_time=float(self.calls),
+                        trigger_time=self.calls + 0.068,
+                        i_samples=[2048] * 4096,
+                        q_samples=[2048] * 4096,
+                    )
+                monitor._running = False
+                return None
+
+            @staticmethod
+            def drain_diagnostics():
+                return [{"accepted": True, "reason": "accepted", "response_bytes": 4096}]
+
+            @staticmethod
+            def reset():
+                return None
+
+        class Processor:
+            @staticmethod
+            def process_capture(*_args, **_kwargs):
+                if isinstance(processor_result, Exception):
+                    raise processor_result
+                return processor_result
+
+        published = []
+        monkeypatch.setattr(monitor_module, "get_session_logger", lambda: session_logger)
+        monkeypatch.setattr("openflight.session_logger.get_session_logger", lambda: session_logger)
+        monkeypatch.setattr(monitor_module.time, "sleep", lambda _delay: None)
+        monitor.trigger = Trigger()
+        monitor.processor = Processor()
+        monitor._diagnostic_callback = published.append
+        monitor._running = True
+        monitor._capture_loop()
+        return monitor, session_logger, published, state
+
+    def test_processor_exception_with_a_dead_disk_keeps_the_loop_running(
+        self, monkeypatch, tmp_path
+    ):
+        monitor, session_logger, published, _state = self._drive(
+            monkeypatch,
+            tmp_path,
+            fail=lambda line: True,
+            processor_result=RuntimeError("FFT failed"),
+        )
+
+        assert monitor.trigger.calls == 4  # three captures handled, then the stop
+        assert [e["reason"] for e in published] == ["processing_error"] * 3
+        assert all("No space left on device" in e["storage_error"] for e in published)
+        assert session_logger._stats["failed_captures_write_failed"] == 3
+        assert session_logger._stats.get("failed_captures_logged", 0) == 0
+        assert session_logger._stats["write_failures"] >= 6
+        lines = session_logger.session_path.read_text().strip().split("\n")
+        assert [json.loads(line)["type"] for line in lines] == ["session_start"]
+
+    def test_storage_error_clears_once_writes_succeed_again(self, monkeypatch, tmp_path):
+        monitor, session_logger, published, state = self._drive(
+            monkeypatch, tmp_path, fail=lambda line: True, processor_result=None, captures=1
+        )
+        assert "storage_error" in published[-1]
+
+        state["failing"] = False
+        monitor.trigger.calls = 0
+        monitor._running = True
+        monitor._capture_loop()
+
+        assert "storage_error" not in published[-1]
+        path = session_logger.session_path
+        session_logger.end_session()
+        entries = [json.loads(line) for line in path.read_text().strip().split("\n")]
+        saved = [e for e in entries if e["type"] == "failed_capture"]
+        stats = entries[-1]["stats"]
+        assert [e["failed_index"] for e in saved] == [2]
+        assert stats["failed_captures_logged"] == 1
+        assert stats["failed_captures_write_failed"] == 1
+        assert [e["reason"] for e in entries if e["type"] == "trigger_event"] == [
+            "processing_failed"
+        ]

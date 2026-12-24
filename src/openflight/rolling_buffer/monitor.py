@@ -443,6 +443,11 @@ class RollingBufferMonitor:
         except Exception:
             logger.warning("[MONITOR] Trigger event logging failed", exc_info=True)
 
+        # Tell the operator when captures are not reaching the disk.
+        storage_error = getattr(get_session_logger(), "storage_error", None)
+        if isinstance(storage_error, str):
+            event["storage_error"] = storage_error
+
         try:
             if self._diagnostic_callback:
                 self._diagnostic_callback(event)
@@ -864,12 +869,16 @@ class RollingBufferMonitor:
                     self._record_trigger_event(
                         trigger_diagnostic, accepted=accepted, reason=reason, **fields
                     )
-                log_session_error(
-                    "Rolling buffer capture loop error",
-                    component="rolling_buffer_monitor",
-                    context={"trigger_type": self.trigger_type},
-                    exc=e,
-                )
+                try:
+                    log_session_error(
+                        "Rolling buffer capture loop error",
+                        component="rolling_buffer_monitor",
+                        context={"trigger_type": self.trigger_type},
+                        exc=e,
+                    )
+                except Exception:  # pylint: disable=broad-exception-caught
+                    # A dead disk must not also stop the capture loop.
+                    logger.error("[MONITOR] Session error logging failed", exc_info=True)
                 time.sleep(1.0)
 
     def _create_shot(self, processed: ProcessedCapture) -> Optional[Shot]:

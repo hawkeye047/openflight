@@ -94,6 +94,10 @@ class SessionLogger:
         # corpus) and a write can race end_session() closing the file.
         self._write_lock = threading.Lock()
 
+        # Text of the most recent session-log write error, or None while
+        # writes are succeeding. Callers read it to tell the operator.
+        self.storage_error: Optional[str] = None
+
         # Counters for session summary
         self._stats = {
             "shots_detected": 0,
@@ -311,7 +315,14 @@ class SessionLogger:
                 status = "uncertain"
                 self._session_file.flush()
             except Exception as exc:  # pylint: disable=broad-exception-caught
+                self._stats["write_failures"] = self._stats.get("write_failures", 0) + 1
+                if self.storage_error is None:
+                    print(f"[SESSION] STORAGE ERROR: session log write {status}: {exc}")
+                self.storage_error = f"{type(exc).__name__}: {exc}"
                 return status, exc
+            if self.storage_error is not None:
+                print("[SESSION] Storage recovered: session log writes are succeeding again")
+                self.storage_error = None
             return "written", None
 
     def log_shot(
