@@ -3726,3 +3726,201 @@ class TestFailedCaptureLogging:
         session_logger, _ = self._run(monkeypatch, self._processor(None), logger=session_logger)
 
         assert session_logger.log_trigger_event.call_args.kwargs["reason"] == "processing_failed"
+
+
+class _Loose:
+    """Attribute bag whose unset attributes read as None, and which serializes."""
+
+    def __init__(self, **values):
+        self.__dict__.update(values)
+
+    def __getattr__(self, _name):
+        return None
+
+
+class TestCaptureAndEventAgreeInTheFile(TestFailedCaptureLogging):
+    """Reads the real JSONL: one buffer, one event, identical outcome."""
+
+    @staticmethod
+    def _real_logger(tmp_path):
+        from openflight.session_logger import SessionLogger
+
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        return logger
+
+    @staticmethod
+    def _records(logger):
+        path = logger.session_path
+        logger.end_session()
+        entries = [json.loads(line) for line in path.read_text().strip().split("\n")]
+        buffers = [
+            e
+            for e in entries
+            if e["type"] in ("failed_capture", "rolling_buffer_capture", "rejected_capture")
+        ]
+        events = [e for e in entries if e["type"] == "trigger_event"]
+        return buffers, events, entries[-1]["stats"]
+
+    @staticmethod
+    def _shot(speed=150.0):
+        return _Loose(ball_speed_mph=speed, timestamp=datetime.now())
+
+    @staticmethod
+    def _processed(speed=150.0, **extra):
+        return _Loose(**{"ball_speed_mph": speed, "timeline": _Loose(readings=[]), **extra})
+
+    def test_validation_failure_with_a_broken_timeline_keeps_its_reason(
+        self, monkeypatch, tmp_path
+    ):
+        logger = self._real_logger(tmp_path)
+        processed = self._processed(9.5, timeline=None)
+
+        self._run(
+            monkeypatch,
+            self._processor(processed),
+            create_shot=lambda _processed: None,
+            logger=logger,
+        )
+
+        buffers, events, stats = self._records(logger)
+        assert [(b["type"], b["reason"]) for b in buffers] == [
+            ("failed_capture", "shot_validation_failed")
+        ]
+        assert [(e["accepted"], e["reason"]) for e in events] == [(False, "shot_validation_failed")]
+        assert buffers[0]["ball_speed_mph"] == events[0]["ball_speed_mph"] == 9.5
+        assert stats["failed_captures_logged"] == 1
+
+    @pytest.mark.parametrize(
+        ("result", "reason"),
+        [(None, "processing_failed"), (RuntimeError("FFT failed"), "processing_error")],
+    )
+    def test_processing_failures_write_one_buffer_and_one_matching_event(
+        self, monkeypatch, tmp_path, result, reason
+    ):
+        logger = self._real_logger(tmp_path)
+
+        self._run(monkeypatch, self._processor(result), logger=logger)
+
+        buffers, events, _stats = self._records(logger)
+        assert [(b["type"], b["reason"]) for b in buffers] == [("failed_capture", reason)]
+        assert [(e["accepted"], e["reason"]) for e in events] == [(False, reason)]
+
+    def test_accepted_shot_writes_one_shot_buffer_and_one_accepted_event(
+        self, monkeypatch, tmp_path
+    ):
+        logger = self._real_logger(tmp_path)
+        delivered = []
+
+        self._run(
+            monkeypatch,
+            self._processor(self._processed()),
+            create_shot=lambda _processed: self._shot(),
+            shot_callback=delivered.append,
+            logger=logger,
+        )
+
+        buffers, events, stats = self._records(logger)
+        assert [b["type"] for b in buffers] == ["rolling_buffer_capture"]
+        assert [(e["accepted"], e["reason"]) for e in events] == [(True, "accepted")]
+        assert len(delivered) == 1
+        assert stats.get("failed_captures_logged", 0) == 0
+
+    def test_error_while_assembling_a_shot_record_is_one_consistent_failure(
+        self, monkeypatch, tmp_path
+    ):
+        class BrokenSpin:
+            def __getattr__(self, name):
+                raise RuntimeError("spin result corrupt")
+
+        logger = self._real_logger(tmp_path)
+        delivered = []
+
+        self._run(
+            monkeypatch,
+            self._processor(self._processed(spin=BrokenSpin())),
+            create_shot=lambda _processed: self._shot(),
+            shot_callback=delivered.append,
+            logger=logger,
+        )
+
+        buffers, events, _stats = self._records(logger)
+        assert [(b["type"], b["reason"]) for b in buffers] == [
+            ("failed_capture", "processing_error")
+        ]
+        assert [(e["accepted"], e["reason"]) for e in events] == [(False, "processing_error")]
+        assert not delivered
+
+    def test_shot_callback_error_after_logging_adds_nothing(self, monkeypatch, tmp_path):
+        logger = self._real_logger(tmp_path)
+
+        def exploding_callback(_shot):
+            raise RuntimeError("UI disconnected")
+
+        self._run(
+            monkeypatch,
+            self._processor(self._processed()),
+            create_shot=lambda _processed: self._shot(),
+            shot_callback=exploding_callback,
+            logger=logger,
+        )
+
+        buffers, events, _stats = self._records(logger)
+        assert [b["type"] for b in buffers] == ["rolling_buffer_capture"]
+        assert [(e["accepted"], e["reason"]) for e in events] == [(True, "accepted")]
+
+    def test_transient_failure_writing_the_shot_buffer_still_delivers_the_shot(
+        self, monkeypatch, tmp_path
+    ):
+        logger = self._real_logger(tmp_path)
+        real = logger._session_file
+
+        class FailShotBuffer:
+            def write(self, line):
+                if '"type": "rolling_buffer_capture"' in line:
+                    raise OSError(28, "No space left on device")
+                return real.write(line)
+
+            flush = staticmethod(real.flush)
+            close = staticmethod(real.close)
+
+        logger._session_file = FailShotBuffer()
+        delivered = []
+
+        self._run(
+            monkeypatch,
+            self._processor(self._processed()),
+            create_shot=lambda _processed: self._shot(),
+            shot_callback=delivered.append,
+            logger=logger,
+        )
+
+        buffers, events, _stats = self._records(logger)
+        assert buffers == []
+        assert [(e["accepted"], e["reason"]) for e in events] == [(True, "accepted")]
+        assert len(delivered) == 1
+
+    def test_transient_failure_writing_a_failed_buffer_keeps_the_event_and_the_count_honest(
+        self, monkeypatch, tmp_path
+    ):
+        logger = self._real_logger(tmp_path)
+        real = logger._session_file
+
+        class FailFailedBuffer:
+            def write(self, line):
+                if '"type": "failed_capture"' in line:
+                    raise OSError(28, "No space left on device")
+                return real.write(line)
+
+            flush = staticmethod(real.flush)
+            close = staticmethod(real.close)
+
+        logger._session_file = FailFailedBuffer()
+
+        self._run(monkeypatch, self._processor(None), logger=logger)
+
+        buffers, events, stats = self._records(logger)
+        assert buffers == []
+        assert [(e["accepted"], e["reason"]) for e in events] == [(False, "processing_failed")]
+        assert stats.get("failed_captures_logged", 0) == 0
+        assert stats["failed_captures_write_failed"] == 1

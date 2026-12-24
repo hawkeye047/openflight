@@ -892,3 +892,110 @@ class TestLogFailedCapture:
         logger = SessionLogger(log_dir=tmp_path, enabled=False)
         self._log(logger)
         assert not list(tmp_path.iterdir())
+
+
+class _FlakyFile:
+    """Wraps the open session file and fails chosen writes or flushes."""
+
+    def __init__(self, real, *, fail_write=lambda line: False, fail_flush=lambda line: False):
+        self._real = real
+        self._fail_write = fail_write
+        self._fail_flush = fail_flush
+        self._last = ""
+        self.write_calls = []
+
+    def write(self, line):
+        self.write_calls.append(line)
+        self._last = line
+        if self._fail_write(line):
+            raise OSError(28, "No space left on device")
+        return self._real.write(line)
+
+    def flush(self):
+        if self._fail_flush(self._last):
+            raise OSError(5, "Input/output error")
+        return self._real.flush()
+
+    def close(self):
+        return self._real.close()
+
+
+class TestFailedCaptureWriteAccounting:
+    """The session summary must agree with what is actually in the file."""
+
+    @staticmethod
+    def _read(path):
+        return [json.loads(line) for line in path.read_text().strip().split("\n")]
+
+    @staticmethod
+    def _log(logger, reason="processing_failed"):
+        return logger.log_failed_capture(
+            trigger_type="sound",
+            reason=reason,
+            sample_time=100.0,
+            trigger_time=100.068,
+            i_samples=[2048] * 4096,
+            q_samples=[2048] * 4096,
+            sample_rate_hz=30000,
+        )
+
+    def _start(self, tmp_path, **flaky):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        logger._session_file = _FlakyFile(logger._session_file, **flaky)
+        return logger
+
+    def test_transient_write_failure_is_not_counted_as_saved(self, tmp_path):
+        seen = []
+
+        def first_failed_capture(line):
+            if '"type": "failed_capture"' in line:
+                seen.append(line)
+                return len(seen) == 1
+            return False
+
+        logger = self._start(tmp_path, fail_write=first_failed_capture)
+        statuses = [self._log(logger) for _ in range(3)]
+        path = logger.session_path
+        logger.end_session()
+
+        entries = self._read(path)
+        saved = [e for e in entries if e["type"] == "failed_capture"]
+        stats = entries[-1]["stats"]
+        assert statuses == ["failed", "written", "written"]
+        assert [e["failed_index"] for e in saved] == [2, 3]
+        assert all(len(e["i_samples"]) == 4096 for e in saved)
+        assert stats["failed_captures_logged"] == len(saved) == 2
+        assert stats["failed_captures_write_failed"] == 1
+        assert stats.get("failed_captures_write_uncertain", 0) == 0
+
+    def test_flush_failure_is_uncertain_and_never_retried(self, tmp_path):
+        logger = self._start(tmp_path, fail_flush=lambda line: '"failed_capture"' in line)
+        flaky = logger._session_file
+
+        status = self._log(logger)
+
+        assert status == "uncertain"
+        assert sum('"failed_capture"' in line for line in flaky.write_calls) == 1
+        path = logger.session_path
+        logger._session_file = flaky._real
+        logger.end_session()
+        stats = self._read(path)[-1]["stats"]
+        assert stats.get("failed_captures_logged", 0) == 0
+        assert stats["failed_captures_write_uncertain"] == 1
+
+    def test_closed_session_counts_as_not_saved(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        path = logger.session_path
+        logger.end_session()
+
+        assert self._log(logger) == "closed"
+        assert logger._stats.get("failed_captures_logged", 0) == 0
+        assert logger._stats["failed_captures_write_failed"] == 1
+        assert not [e for e in self._read(path) if e["type"] == "failed_capture"]
+
+    def test_other_entry_types_still_raise_on_write_failure(self, tmp_path):
+        logger = self._start(tmp_path, fail_write=lambda line: '"type": "error"' in line)
+        with pytest.raises(OSError):
+            logger.log_error("boom")

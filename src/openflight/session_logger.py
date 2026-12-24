@@ -282,16 +282,37 @@ class SessionLogger:
         is serialized outside the lock to keep the critical section to the
         write+flush.
         """
+        status, error = self._try_write_entry(entry_type, data)
+        if error is not None:
+            raise error
+        return status
+
+    def _try_write_entry(self, entry_type: str, data: Dict[str, Any]):
+        """Write one entry and say what is known about it, without raising.
+
+        Returns ``(status, error)``. ``written`` means write and flush both
+        returned. ``closed`` means there is no open session file. ``failed``
+        means the write itself raised, so the line is not in the file.
+        ``uncertain`` means the write returned and the flush raised, so the
+        line may or may not reach the disk. Nothing is retried: repeating an
+        uncertain write could put the same record in the file twice.
+        """
         if not self._session_file:
-            return
+            return "closed", None
 
         line = json.dumps({"ts": datetime.now().isoformat(), "type": entry_type, **data}) + "\n"
 
         with self._write_lock:
             if not self._session_file:
-                return
-            self._session_file.write(line)
-            self._session_file.flush()
+                return "closed", None
+            status = "failed"
+            try:
+                self._session_file.write(line)
+                status = "uncertain"
+                self._session_file.flush()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                return status, exc
+            return "written", None
 
     def log_shot(
         self,
@@ -619,15 +640,24 @@ class SessionLogger:
         capture that fails processing is the one a saturation or signal audit
         most needs, so every one is kept. ``ball_speed_mph`` is the processor's
         value when validation rejected it; it is never a reported shot speed.
+
+        Never raises on a storage error. Returns ``written``, ``failed``,
+        ``uncertain``, ``closed`` or ``disabled``. ``session_end`` stats count
+        ``failed_captures_logged`` (confirmed writes only),
+        ``failed_captures_write_failed`` and ``failed_captures_write_uncertain``.
         """
         if not self.enabled:
-            return
+            return "disabled"
 
-        self._stats["failed_captures_logged"] = self._stats.get("failed_captures_logged", 0) + 1
-        self._write_entry(
+        # failed_index numbers attempts, so a gap in the file marks a capture
+        # whose write did not succeed. Only confirmed writes count as logged.
+        attempt = (
+            sum(self._stats.get(key, 0) for key in set(self._FAILED_CAPTURE_COUNTERS.values())) + 1
+        )
+        status, _error = self._try_write_entry(
             "failed_capture",
             {
-                "failed_index": self._stats["failed_captures_logged"],
+                "failed_index": attempt,
                 "trigger_type": trigger_type,
                 "reason": reason,
                 "sample_time": sample_time,
@@ -644,6 +674,16 @@ class SessionLogger:
                 "clock_sync_offset_s": clock_sync_offset_s,
             },
         )
+        counter = self._FAILED_CAPTURE_COUNTERS[status]
+        self._stats[counter] = self._stats.get(counter, 0) + 1
+        return status
+
+    _FAILED_CAPTURE_COUNTERS = {
+        "written": "failed_captures_logged",
+        "failed": "failed_captures_write_failed",
+        "closed": "failed_captures_write_failed",
+        "uncertain": "failed_captures_write_uncertain",
+    }
 
     def log_rolling_buffer_capture(
         self,
