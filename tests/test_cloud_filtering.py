@@ -192,6 +192,14 @@ class TestBuildUploadBody:
 
 
 class TestRejectedCaptureUpload:
+    def test_failed_capture_uploads_only_in_raw_mode(self):
+        """Raw I/Q of a capture that produced no shot follows the same rule."""
+        lines = [_line("failed_capture", reason="processing_failed", i_samples=[1], q_samples=[3])]
+
+        assert flt.filter_session_lines(lines, device_id="dev-1").kept_lines == []
+        kept = flt.filter_session_lines(lines, device_id="dev-1", raw_mode=True).kept_lines
+        assert [json.loads(line)["type"] for line in kept] == ["failed_capture"]
+
     def test_rejected_capture_uploads_only_in_raw_mode(self):
         """Raw I/Q of a rejected trigger is as heavy as a shot's: dropped from
         a normal upload, kept when raw uploads are on."""

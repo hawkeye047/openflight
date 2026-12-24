@@ -60,6 +60,7 @@ class SessionLogger:
     - config_change: Radar configuration changed
     - error: Processing failures (component, context, optional exception metadata)
     - rejected_capture: Raw OPS I/Q of a trigger rejected as not a shot
+    - failed_capture: Raw OPS I/Q of an accepted trigger that produced no shot
     """
 
     DEFAULT_LOG_DIR = Path.home() / "openflight_sessions"
@@ -590,6 +591,57 @@ class SessionLogger:
                 "q_samples": q_samples,
                 "peak_outbound_mph": peak_outbound_mph,
                 "response_bytes": response_bytes,
+            },
+        )
+
+    def log_failed_capture(
+        self,
+        trigger_type: str,
+        reason: str,
+        sample_time: float,
+        trigger_time: float,
+        i_samples: List[int],
+        q_samples: List[int],
+        sample_rate_hz: Optional[int] = None,
+        ball_speed_mph: Optional[float] = None,
+        first_byte_timestamp: Optional[float] = None,
+        trigger_timestamp: Optional[float] = None,
+        trigger_timestamp_source: Optional[str] = None,
+        clock_sync_offset_s: Optional[float] = None,
+    ):
+        """Log the raw I/Q of an accepted trigger whose processing produced no shot.
+
+        ``reason`` is the same string as the matching ``trigger_event``:
+        ``processing_failed``, ``shot_validation_failed`` or ``processing_error``.
+        Its own entry type, so readers of ``rolling_buffer_capture`` never take
+        it for a shot and readers of ``rejected_capture`` never take it for a
+        trigger-stage rejection. Not subject to ``MAX_REJECTED_CAPTURES``: a
+        capture that fails processing is the one a saturation or signal audit
+        most needs, so every one is kept. ``ball_speed_mph`` is the processor's
+        value when validation rejected it; it is never a reported shot speed.
+        """
+        if not self.enabled:
+            return
+
+        self._stats["failed_captures_logged"] = self._stats.get("failed_captures_logged", 0) + 1
+        self._write_entry(
+            "failed_capture",
+            {
+                "failed_index": self._stats["failed_captures_logged"],
+                "trigger_type": trigger_type,
+                "reason": reason,
+                "sample_time": sample_time,
+                "trigger_time": trigger_time,
+                "trigger_offset_ms": (trigger_time - sample_time) * 1000,
+                "sample_count": len(i_samples),
+                "sample_rate_hz": sample_rate_hz,
+                "i_samples": i_samples,
+                "q_samples": q_samples,
+                "ball_speed_mph": ball_speed_mph,
+                "first_byte_timestamp": first_byte_timestamp,
+                "trigger_timestamp": trigger_timestamp,
+                "trigger_timestamp_source": trigger_timestamp_source,
+                "clock_sync_offset_s": clock_sync_offset_s,
             },
         )
 

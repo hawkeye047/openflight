@@ -807,3 +807,88 @@ class TestLogRejectedCapture:
         self._log(logger)
 
         assert list(tmp_path.iterdir()) == []
+
+
+class TestLogFailedCapture:
+    """Accepted triggers that produce no shot keep their raw I/Q."""
+
+    @staticmethod
+    def _entries(logger, entry_type):
+        lines = logger.session_path.read_text().strip().split("\n")
+        return [e for e in map(json.loads, lines) if e["type"] == entry_type]
+
+    def _log(self, logger, reason="processing_failed", **extra):
+        logger.log_failed_capture(
+            trigger_type="sound",
+            reason=reason,
+            sample_time=100.0,
+            trigger_time=100.068,
+            i_samples=[0, 4095, 2048, 2048],
+            q_samples=[2048, 2048, 0, 4095],
+            sample_rate_hz=30000,
+            **extra,
+        )
+
+    def test_entry_keeps_samples_reason_and_settings(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+
+        self._log(logger, reason="shot_validation_failed", ball_speed_mph=9.5)
+
+        (entry,) = self._entries(logger, "failed_capture")
+        assert entry["reason"] == "shot_validation_failed"
+        assert entry["i_samples"] == [0, 4095, 2048, 2048]
+        assert entry["q_samples"] == [2048, 2048, 0, 4095]
+        assert entry["sample_count"] == 4
+        assert entry["sample_rate_hz"] == 30000
+        assert entry["trigger_offset_ms"] == pytest.approx(68.0)
+        assert entry["ball_speed_mph"] == 9.5
+        assert entry["failed_index"] == 1
+        assert not self._entries(logger, "rolling_buffer_capture")
+        assert not self._entries(logger, "rejected_capture")
+
+    def test_kept_after_the_rejected_capture_cap_is_reached(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(SessionLogger, "MAX_REJECTED_CAPTURES", 2)
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        for _ in range(3):
+            logger.log_rejected_capture(
+                trigger_type="sound",
+                reason="no_outbound_speed",
+                sample_time=1.0,
+                trigger_time=1.068,
+                i_samples=[2048],
+                q_samples=[2048],
+            )
+
+        for reason in ("processing_failed", "shot_validation_failed", "processing_error"):
+            self._log(logger, reason=reason)
+
+        assert len(self._entries(logger, "rejected_capture")) == 2
+        failed = self._entries(logger, "failed_capture")
+        assert [e["reason"] for e in failed] == [
+            "processing_failed",
+            "shot_validation_failed",
+            "processing_error",
+        ]
+        assert [e["failed_index"] for e in failed] == [1, 2, 3]
+
+    def test_counted_in_session_summary_and_reset_between_sessions(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        self._log(logger)
+        self._log(logger)
+        first = logger.session_path
+        logger.end_session()
+        summary = json.loads(first.read_text().strip().split("\n")[-1])
+        assert summary["type"] == "session_end"
+        assert json.dumps(summary).count('"failed_captures_logged": 2') == 1
+
+        logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        self._log(logger)
+        assert self._entries(logger, "failed_capture")[0]["failed_index"] == 1
+
+    def test_skipped_when_disabled(self, tmp_path):
+        logger = SessionLogger(log_dir=tmp_path, enabled=False)
+        self._log(logger)
+        assert not list(tmp_path.iterdir())

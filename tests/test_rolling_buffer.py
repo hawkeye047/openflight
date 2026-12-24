@@ -3573,3 +3573,156 @@ class TestRejectedTriggerCaptures:
         monitor._emit_diagnostics()
 
         assert session_logger.log_trigger_event.call_args.kwargs["reason"] == "no_ball_speed"
+
+
+class TestFailedCaptureLogging:
+    """Every accepted trigger's I/Q reaches the session log exactly once."""
+
+    @staticmethod
+    def _run(monkeypatch, processor, *, create_shot=None, shot_callback=None, logger=None):
+        from openflight.rolling_buffer import RollingBufferMonitor, monitor as monitor_module
+
+        monitor = RollingBufferMonitor(port=None, trigger_type="sound")
+        capture = IQCapture(
+            sample_time=0.0,
+            trigger_time=0.068,
+            i_samples=[0, 4095] * 8,
+            q_samples=[2048] * 16,
+            first_byte_timestamp=1000.5,
+        )
+
+        class OneCaptureTrigger:
+            calls = 0
+
+            def wait_for_trigger(self, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return capture
+                monitor._running = False
+                return None
+
+            @staticmethod
+            def drain_diagnostics():
+                return [{"accepted": True, "reason": "accepted", "response_bytes": 4096}]
+
+            @staticmethod
+            def reset():
+                return None
+
+        session_logger = logger or MagicMock()
+        monkeypatch.setattr(monitor_module, "get_session_logger", lambda: session_logger)
+        monkeypatch.setattr(monitor_module.time, "sleep", lambda _delay: None)
+        monitor.trigger = OneCaptureTrigger()
+        monitor.processor = processor
+        if create_shot is not None:
+            monitor._create_shot = create_shot
+        monitor._shot_callback = shot_callback
+        monitor._diagnostic_callback = None
+        monitor._running = True
+        monitor._capture_loop()
+        return session_logger, capture
+
+    @staticmethod
+    def _processor(result):
+        class Processor:
+            @staticmethod
+            def process_capture(*_args, **_kwargs):
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+        return Processor()
+
+    @staticmethod
+    def _order(session_logger):
+        return [c[0] for c in session_logger.method_calls if c[0].startswith("log_")]
+
+    def test_processing_failed_keeps_the_capture_before_its_trigger_event(self, monkeypatch):
+        session_logger, capture = self._run(monkeypatch, self._processor(None))
+
+        kwargs = session_logger.log_failed_capture.call_args.kwargs
+        assert kwargs["reason"] == "processing_failed"
+        assert kwargs["i_samples"] is capture.i_samples
+        assert kwargs["q_samples"] is capture.q_samples
+        assert kwargs["sample_rate_hz"] == 30000
+        assert kwargs["first_byte_timestamp"] == 1000.5
+        assert session_logger.log_failed_capture.call_count == 1
+        assert self._order(session_logger) == ["log_failed_capture", "log_trigger_event"]
+        assert session_logger.log_trigger_event.call_args.kwargs["reason"] == "processing_failed"
+        session_logger.log_rolling_buffer_capture.assert_not_called()
+
+    def test_shot_validation_failed_keeps_the_capture_and_the_rejected_speed(self, monkeypatch):
+        processed = MagicMock()
+        processed.ball_speed_mph = 9.5
+        processed.timeline.readings = []
+
+        session_logger, _ = self._run(
+            monkeypatch, self._processor(processed), create_shot=lambda _processed: None
+        )
+
+        kwargs = session_logger.log_failed_capture.call_args.kwargs
+        assert kwargs["reason"] == "shot_validation_failed"
+        assert kwargs["ball_speed_mph"] == 9.5
+        assert session_logger.log_failed_capture.call_count == 1
+        assert session_logger.log_trigger_event.call_args.kwargs["reason"] == (
+            "shot_validation_failed"
+        )
+        session_logger.log_rolling_buffer_capture.assert_not_called()
+
+    def test_processing_error_keeps_the_capture(self, monkeypatch):
+        session_logger, _ = self._run(monkeypatch, self._processor(RuntimeError("FFT failed")))
+
+        assert session_logger.log_failed_capture.call_args.kwargs["reason"] == "processing_error"
+        assert session_logger.log_failed_capture.call_count == 1
+        assert session_logger.log_trigger_event.call_args.kwargs["reason"] == "processing_error"
+
+    def test_error_after_a_failure_was_logged_does_not_write_the_capture_twice(self, monkeypatch):
+        session_logger = MagicMock()
+        session_logger.log_trigger_event.side_effect = RuntimeError("disk full")
+        processed = MagicMock()
+        processed.ball_speed_mph = 9.5
+        processed.timeline = None  # makes the validation branch raise after logging
+
+        session_logger, _ = self._run(
+            monkeypatch,
+            self._processor(processed),
+            create_shot=lambda _processed: None,
+            logger=session_logger,
+        )
+
+        assert session_logger.log_failed_capture.call_count == 1
+        assert session_logger.log_failed_capture.call_args.kwargs["reason"] == (
+            "shot_validation_failed"
+        )
+
+    def test_error_after_a_shot_was_logged_does_not_also_log_a_failure(self, monkeypatch):
+        processed = MagicMock()
+        processed.ball_speed_mph = 150.0
+        shot = MagicMock()
+        shot.ball_speed_mph = 150.0
+        shot.club_speed_mph = None
+        shot.spin_rpm = None
+        shot.spin_rejection_reason = None
+        shot.spin_peak_freq_hz = None
+        shot.estimated_carry_yards = None
+
+        def exploding_callback(_shot):
+            raise RuntimeError("UI disconnected")
+
+        session_logger, _ = self._run(
+            monkeypatch,
+            self._processor(processed),
+            create_shot=lambda _processed: shot,
+            shot_callback=exploding_callback,
+        )
+
+        assert session_logger.log_rolling_buffer_capture.call_count == 1
+        session_logger.log_failed_capture.assert_not_called()
+
+    def test_failure_logging_never_breaks_the_capture_loop(self, monkeypatch):
+        session_logger = MagicMock()
+        session_logger.log_failed_capture.side_effect = OSError("disk full")
+
+        session_logger, _ = self._run(monkeypatch, self._processor(None), logger=session_logger)
+
+        assert session_logger.log_trigger_event.call_args.kwargs["reason"] == "processing_failed"

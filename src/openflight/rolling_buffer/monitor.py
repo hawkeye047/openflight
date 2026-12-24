@@ -509,12 +509,46 @@ class RollingBufferMonitor:
         except Exception:
             logger.warning("[MONITOR] Rejected capture logging failed", exc_info=True)
 
+    def _log_failed_capture(
+        self,
+        reason: str,
+        capture: IQCapture,
+        ball_speed_mph: Optional[float] = None,
+    ):
+        """Keep the I/Q of a triggered capture that produced no shot (never raises).
+
+        Without this, the captures most likely to be saturated or malformed
+        leave only a ``trigger_event`` behind and cannot be audited offline.
+        """
+        try:
+            session_logger = get_session_logger()
+            if session_logger:
+                session_logger.log_failed_capture(
+                    trigger_type=self.trigger_type,
+                    reason=reason,
+                    sample_time=capture.sample_time,
+                    trigger_time=capture.trigger_time,
+                    i_samples=capture.i_samples,
+                    q_samples=capture.q_samples,
+                    sample_rate_hz=self.sample_rate_ksps * 1000,
+                    ball_speed_mph=ball_speed_mph,
+                    first_byte_timestamp=capture.first_byte_timestamp,
+                    trigger_timestamp=capture.trigger_timestamp,
+                    trigger_timestamp_source=capture.trigger_timestamp_source,
+                    clock_sync_offset_s=capture.clock_sync_offset_s,
+                )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning("[MONITOR] Failed capture logging failed", exc_info=True)
+
     def _capture_loop(self):
         """Main capture loop - wait for trigger, process, emit shot."""
         while self._running:
             capture = None
             trigger_diagnostic = {}
             trigger_event_recorded = False
+            # Each capture's I/Q is written to the session log exactly once:
+            # as a shot, or as a failed capture.
+            capture_logged = False
             trigger_latency_ms = 0.0
             try:
                 trigger_start = time.time()
@@ -571,6 +605,8 @@ class RollingBufferMonitor:
                 if processed is None:
                     self._notify_processing("failed")
                     logger.warning("[MONITOR] Failed to process capture")
+                    capture_logged = True
+                    self._log_failed_capture("processing_failed", capture)
                     self._record_trigger_event(
                         trigger_diagnostic,
                         accepted=False,
@@ -627,6 +663,7 @@ class RollingBufferMonitor:
                     session_logger = get_session_logger()
                     if session_logger:
                         # Log raw I/Q data for offline analysis
+                        capture_logged = True
                         session_logger.log_rolling_buffer_capture(
                             shot_number=shot.shot_number,
                             sample_time=capture.sample_time,
@@ -776,6 +813,12 @@ class RollingBufferMonitor:
                         "[MONITOR] Shot validation failed: ball=%.1f mph (min 15 mph)",
                         processed.ball_speed_mph if processed else 0,
                     )
+                    capture_logged = True
+                    self._log_failed_capture(
+                        "shot_validation_failed",
+                        capture,
+                        ball_speed_mph=processed.ball_speed_mph,
+                    )
                     self._record_trigger_event(
                         trigger_diagnostic,
                         accepted=False,
@@ -793,6 +836,8 @@ class RollingBufferMonitor:
             except Exception as e:
                 self._notify_processing("failed")
                 logger.error("[MONITOR] Capture loop error: %s", e, exc_info=True)
+                if capture is not None and not capture_logged:
+                    self._log_failed_capture("processing_error", capture)
                 if capture is not None and not trigger_event_recorded:
                     self._record_trigger_event(
                         trigger_diagnostic,
