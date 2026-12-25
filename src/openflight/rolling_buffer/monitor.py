@@ -209,6 +209,8 @@ class RollingBufferMonitor:
         self.trigger_type = trigger_type
         self.sample_rate_ksps = sample_rate_ksps
         self.trigger = create_trigger(trigger_type, **trigger_kwargs)
+        # Reserve each trigger's identity when its reply starts arriving.
+        self.trigger.reply_context_source = self._reply_context
 
         self._running = False
         self._capture_thread: Optional[threading.Thread] = None
@@ -488,6 +490,10 @@ class RollingBufferMonitor:
             logger.warning("[MONITOR] Trigger ID allocation failed", exc_info=True)
             return None
 
+    def _reply_context(self) -> dict:
+        """What the trigger attaches to a reply at its first byte."""
+        return {"trigger_id": self._next_trigger_id()}
+
     def _report_ops243_settings(self):
         """Tell the session log what was commanded, apart from any readback."""
         try:
@@ -522,9 +528,10 @@ class RollingBufferMonitor:
 
         for diag in diagnostics:
             diag["trigger_type"] = self.trigger_type
-            # One ID per radar reply the trigger layer reported, in arrival
-            # order. Every record about this trigger carries it.
-            diag["trigger_id"] = self._next_trigger_id()
+            # The sound trigger reserves the ID at the reply's first byte.
+            # Triggers that do not report a first byte get one here.
+            if diag.get("trigger_id") is None:
+                diag["trigger_id"] = self._next_trigger_id()
             # Use trigger's own edge-to-S! latency if measured,
             # otherwise fall back to wall-clock (includes idle wait + serial transfer)
             latency = diag.pop("trigger_latency_ms", None) or wall_clock_ms
@@ -635,6 +642,12 @@ class RollingBufferMonitor:
                 capture = self.trigger.wait_for_trigger(**trigger_kwargs)
 
                 if not self._running:
+                    # A reply seen while stopping is still one trigger.
+                    stopped = self._emit_diagnostics()
+                    if capture is not None:
+                        self._record_trigger_event(
+                            stopped, accepted=False, reason="monitor_stopped"
+                        )
                     break
 
                 trigger_latency_ms = (time.time() - trigger_start) * 1000
@@ -928,6 +941,13 @@ class RollingBufferMonitor:
             except Exception as e:
                 self._notify_processing("failed")
                 logger.error("[MONITOR] Capture loop error: %s", e, exc_info=True)
+                if capture is None:
+                    # The trigger raised. Any reply it had started is already
+                    # in its queue; write that event before recovering.
+                    try:
+                        self._emit_diagnostics(trigger_latency_ms)
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        logger.warning("[MONITOR] Trigger diagnostics lost", exc_info=True)
                 if capture is not None and not capture_logged:
                     self._log_failed_capture(
                         "processing_error", capture, trigger_id=trigger_diagnostic.get("trigger_id")
