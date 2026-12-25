@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -45,7 +46,7 @@ from openflight.rolling_buffer.monitor import RollingBufferMonitor
 
 from . import synth
 
-PLAYER_VERSION = "1"
+PLAYER_VERSION = "2"
 BASE_TIME = datetime(2026, 12, 25, 12, 0, 0)
 BASE_EPOCH = 1798200000.0
 LEVELS = {1: "raw", 2: "injected", 3: "replayed"}
@@ -55,12 +56,15 @@ BYPASSED = {
     1: [
         "sound trigger and GPIO edge",
         "serial transport to both radars",
-        "the OPS243 capture loop, including trigger acceptance and rejection",
+        "trigger acceptance and rejection, and the capture loop itself except in "
+        "raw_loop_normal and raw_ops_noise_only, which run it after a stand-in trigger",
         "IWR6843 firmware, UART dump and capture matching by timestamp",
         "camera capture",
         "inclinometer",
         "session logging to disk",
         "real clutter, hands, shaft, club head and net (the signal is one point target)",
+        "the real signal level and the firmware's fixed-point scaling, both unknown: "
+        "signal-to-noise ratio is an assumed input and saturation only occurs where named",
         "the horizontal (TX2) channel, which the synthetic signal does not model",
     ],
     2: [
@@ -86,9 +90,11 @@ class _Monitor:
         self.shots: list[Shot] = []
 
     def get_shots(self) -> list[Shot]:
+        """The session's shots, as the hardware monitor reports them."""
         return list(self.shots)
 
     def get_session_stats(self) -> dict:
+        """The one statistic the server's payloads need."""
         return {"shot_count": len(self.shots)}
 
 
@@ -150,6 +156,11 @@ TWO_CHANNELS = (
 ONE_CHANNEL = ({"two8": 19.6314159, "four4_path_tdm": 31.0}, {"two8": 2.1, "four4_path_tdm": None})
 
 
+RECORDED_EVENTS = ("shot", "shot_update", "session_state", "trigger_diagnostic", "shot_processing")
+# Wall-clock values the real capture loop measures; blanked so fixtures reproduce.
+VOLATILE_KEYS = ("latency_ms", "timestamp")
+
+
 @dataclass
 class Recorder:
     """Collects everything the server emits, with a scripted clock."""
@@ -159,8 +170,11 @@ class Recorder:
 
     def emit(self, event, payload=None, **_kwargs) -> None:
         """Stand-in for ``socketio.emit``: keep the public shot events."""
-        if event in ("shot", "shot_update", "session_state"):
-            self.add("event", event=event, payload=json.loads(json.dumps(payload)))
+        if event in RECORDED_EVENTS:
+            payload = json.loads(json.dumps(payload))
+            if event == "trigger_diagnostic":
+                payload = {k: (None if k in VOLATILE_KEYS else v) for k, v in payload.items()}
+            self.add("event", event=event, payload=payload)
 
     def add(self, kind: str, **fields) -> None:
         """Append one transport record at the current scripted time."""
@@ -168,9 +182,9 @@ class Recorder:
             {"seq": len(self.records) + 1, "at_ms": self.clock_ms, "kind": kind, **fields}
         )
 
-    def note(self, text: str) -> None:
-        """Record something that produced no event."""
-        self.add("note", note=text)
+    def note(self, text: str, **detail) -> None:
+        """Record something that is not an event, such as what a scenario was fed."""
+        self.add("note", note=text, **({"detail": detail} if detail else {}))
 
 
 class Player:
@@ -212,6 +226,7 @@ class Player:
             "get_session_logger": lambda: None,
             "get_profile_store": lambda: SimpleNamespace(get_active=lambda: profile),
             "_publish_phone_shot": lambda *_a, **_k: None,
+            "_publish_phone_event": lambda *_a, **_k: None,
         }
         for name, value in values.items():
             self._swap(server, name, value)
@@ -294,6 +309,49 @@ class Player:
         shot.club = club
         return self._stamp(shot)
 
+    def loop_capture(self, capture, *, club: ClubType = ClubType.IRON_7) -> None:
+        """Level 1: one I/Q buffer through the real capture loop, after the trigger.
+
+        The trigger itself is replaced by a stand-in that hands over ``capture``
+        once. Everything the loop then does is the real code: processing, the
+        failure branches, the trigger diagnostic and the shot callback.
+        """
+        from openflight.rolling_buffer import monitor as monitor_module
+
+        loop = RollingBufferMonitor(port=None, trigger_type="sound")
+
+        class OneCapture:
+            """A trigger that fires once."""
+
+            calls = 0
+
+            def wait_for_trigger(self, **_kwargs):
+                """Hand over the capture, then stop the loop."""
+                self.calls += 1
+                if self.calls == 1:
+                    return capture
+                loop._running = False  # pylint: disable=protected-access
+                return None
+
+            @staticmethod
+            def drain_diagnostics():
+                """One accepted trigger report, as the real trigger would queue."""
+                return [{"accepted": True, "reason": "accepted", "response_bytes": 4096}]
+
+            @staticmethod
+            def reset():
+                """Nothing to re-arm."""
+
+        self._swap(monitor_module, "get_session_logger", lambda: None)
+        loop.trigger = OneCapture()
+        loop._current_club = club  # pylint: disable=protected-access
+        loop._shot_callback = lambda shot: self.publish(self._stamp(shot))  # pylint: disable=protected-access
+        # The server wires exactly this one-line forwarder in its start-up code.
+        loop._diagnostic_callback = lambda data: server.socketio.emit("trigger_diagnostic", data)  # pylint: disable=protected-access
+        loop._processing_callback = server.on_shot_processing  # pylint: disable=protected-access
+        loop._running = True  # pylint: disable=protected-access
+        loop._capture_loop()  # pylint: disable=protected-access
+
     def inject_runtime(self, result_or_error) -> None:
         """Level 2: replace the angle radar's answer with a prepared one."""
         if isinstance(result_or_error, Exception):
@@ -326,15 +384,42 @@ class Player:
 # -- scenarios ------------------------------------------------------------
 
 
-def _raw(name, description, *, ball_ms, launch_deg, ops_ball_mph=None, snapshot=True, **dump):  # pylint: disable=too-many-arguments
+def _raw(  # pylint: disable=too-many-arguments
+    name,
+    description,
+    *,
+    ball_ms,
+    launch_deg,
+    ops_ball_mph=None,
+    snapshot=True,
+    saturating=False,
+    **dump,
+):
     def run(player: Player) -> None:
         truth_mph = ball_ms * synth.MPS_TO_MPH
         ops_mph = truth_mph if ops_ball_mph is None else ops_ball_mph
         capture = synth.ops_capture(
             ball_mph=ops_mph, club_mph=ops_mph / 1.33, seed=11, host_timestamp=BASE_EPOCH
         )
-        raw = synth.iwr_raw_dump(speed_ms=ball_ms, launch_deg=launch_deg, seed=7, **dump)
-        player.source.raw = synth.iwr_snapshot_dump(raw) if snapshot else raw
+        fft_scale = synth.FFT_SCALE
+        if saturating:
+            dump["amplitude"] = synth.SATURATING_AMPLITUDE
+            fft_scale = synth.SATURATING_FFT_SCALE
+        seed = dump.pop("seed", 7)
+        raw = synth.iwr_raw_dump(speed_ms=ball_ms, launch_deg=launch_deg, seed=seed, **dump)
+        if snapshot:
+            raw = synth.iwr_snapshot_dump(raw, fft_scale=fft_scale)
+        player.source.raw = raw
+        player.recorder.note(
+            "synthetic_input",
+            target_mph=round(truth_mph, 2),
+            target_launch_deg=launch_deg,
+            speed_radar_mph=round(ops_mph, 2),
+            angle_dump="range_snapshot" if snapshot else "raw_adc",
+            snr_db=None if saturating else dump.get("snr_db", synth.DEFAULT_SNR_DB),
+            floor_reflection_gain=dump.get("image_gain", 0.0),
+            iq16_endpoint_components=synth.iq16_endpoints(raw) if snapshot else 0,
+        )
         shot = player.raw_ops_shot(capture)
         if shot is None:
             player.recorder.note("ops_processing_returned_no_shot")
@@ -373,9 +458,41 @@ class Scenario:
 
 
 def _ops_noise(player: Player) -> None:
-    capture = synth.ops_noise_capture(seed=3, host_timestamp=BASE_EPOCH)
-    if player.raw_ops_shot(capture) is None:
-        player.recorder.note("accepted_trigger_produced_no_shot_and_no_public_event")
+    """A buffer with no ball in it, through the real capture loop."""
+    player.loop_capture(synth.ops_noise_capture(seed=3, host_timestamp=BASE_EPOCH))
+
+
+def _loop_normal(player: Player) -> None:
+    """A clean shot through the real capture loop, for comparison with the noise case."""
+    player.source.raw = synth.iwr_snapshot_dump(
+        synth.iwr_raw_dump(speed_ms=45.0, launch_deg=18.0, seed=7)
+    )
+    player.loop_capture(
+        synth.ops_capture(ball_mph=100.66, club_mph=75.7, seed=11, host_timestamp=BASE_EPOCH)
+    )
+    player.deliver_enrichment(after_ms=4500)
+
+
+def _deadline(player: Player) -> None:
+    """The angle-radar worker never reports before the real deadline coordinator gives up.
+
+    The deadline constant is shortened for the run so the fixture builds in under
+    a second; the scripted clock records the shipped 20 seconds. No other setting
+    is touched and the late result is offered afterwards, as it would arrive.
+    """
+    shipped_s = server._SHOT_ENRICHMENT_DEADLINE_S  # pylint: disable=protected-access
+    player._swap(server, "_SHOT_ENRICHMENT_DEADLINE_S", 0.15)  # pylint: disable=protected-access
+    player.inject_runtime(_result(player, _measurement("accepted", TWO_CHANNELS)))
+    player.publish(player.injected_shot())
+    events = len(player.recorder.records)
+    for _ in range(200):
+        if len(player.recorder.records) > events:
+            break
+        time.sleep(0.02)
+    else:
+        raise RuntimeError("the deadline coordinator did not finalize the shot")
+    player.recorder.records[-1]["at_ms"] = int(shipped_s * 1000)
+    player.deliver_enrichment(after_ms=int(shipped_s * 1000) + 2500)
 
 
 def _truncated_dump(player: Player) -> None:
@@ -412,8 +529,30 @@ SCENARIOS: list[Scenario] = [
         image_gain=0.6,
     ),
     _raw(
+        "raw_saturated_control",
+        "As raw_normal_iron with the angle-radar output driven into its int16 end stops",
+        ball_ms=45.0,
+        launch_deg=18.0,
+        saturating=True,
+    ),
+    _raw(
+        "raw_saturated_floor_reflection",
+        "As raw_floor_reflection with the same saturation",
+        ball_ms=45.0,
+        launch_deg=18.0,
+        image_gain=0.6,
+        saturating=True,
+    ),
+    _raw(
+        "raw_speed_within_tolerance",
+        "Speed radar reads 110 mph against a 100.7 mph target: inside the 15% gate, so no recovery",
+        ball_ms=45.0,
+        launch_deg=18.0,
+        ops_ball_mph=110.0,
+    ),
+    _raw(
         "raw_speed_dispute_adc_dump",
-        "Speed radar reads 130 mph, angle radar sees a 100.7 mph target; raw ADC dump, so recovery cannot run",
+        "Speed radar reads 130 mph against a 100.7 mph target; raw ADC dump, so no recovery",
         ball_ms=45.0,
         launch_deg=18.0,
         ops_ball_mph=130.0,
@@ -426,8 +565,25 @@ SCENARIOS: list[Scenario] = [
         launch_deg=18.0,
         ops_ball_mph=130.0,
     ),
+    _raw(
+        "raw_speed_dispute_multi_channel",
+        "Speed radar reads 150 mph against the same 100.7 mph target, at a strong signal",
+        ball_ms=45.0,
+        launch_deg=18.0,
+        ops_ball_mph=150.0,
+        snr_db=54.5,
+    ),
     Scenario(
-        "raw_ops_noise_only", 1, "Accepted trigger, speed-radar buffer holds only noise", _ops_noise
+        "raw_loop_normal",
+        1,
+        "Clean shot through the real capture loop: diagnostics and processing states included",
+        _loop_normal,
+    ),
+    Scenario(
+        "raw_ops_noise_only",
+        1,
+        "Trigger fired, speed-radar buffer holds only noise; through the real capture loop",
+        _ops_noise,
     ),
     Scenario(
         "raw_truncated_angle_dump",
@@ -484,6 +640,12 @@ SCENARIOS: list[Scenario] = [
         after_ms=15000,
     ),
     Scenario(
+        "injected_enrichment_deadline",
+        2,
+        "The angle-radar worker misses the 20 second deadline; its late result is discarded",
+        _deadline,
+    ),
+    Scenario(
         "injected_enrichment_queue_full",
         2,
         "More shots than the enrichment queue holds; the real skip path fires",
@@ -511,20 +673,37 @@ def _events(records: list[dict]) -> list[dict]:
 
 
 def _renumber(records: list[dict]) -> list[dict]:
-    return [{**r, "seq": i + 1, "level": 3} for i, r in enumerate(records)]
+    """Number in delivery order. ``at_ms`` is delivery time and never runs backwards;
+    ``emitted_at_ms`` is when the server emitted the event."""
+    out = []
+    for index, record in enumerate(records):
+        record = {**record, "seq": index + 1, "level": 3}
+        if record["kind"] == "event":
+            record.setdefault("emitted_at_ms", record["at_ms"])
+        out.append(record)
+    assert all(a["at_ms"] <= b["at_ms"] for a, b in zip(out, out[1:])), "delivery ran backwards"
+    return out
 
 
 def replay_duplicate(source: list[dict]) -> list[dict]:
     """Every event delivered twice, as an at-least-once transport may."""
     out = []
     for record in _events(source):
+        record = {**record, "emitted_at_ms": record["at_ms"]}
         out += [record, {**record, "at_ms": record["at_ms"] + 40}]
+    out.sort(key=lambda r: r["at_ms"])
     return _renumber(out)
 
 
 def replay_out_of_order(source: list[dict]) -> list[dict]:
-    """The final result delivered before the provisional one."""
-    return _renumber(list(reversed(_events(source))))
+    """The final result delivered before the provisional one.
+
+    The provisional event is held back until 100 ms after the final one arrives.
+    """
+    events = [{**r, "emitted_at_ms": r["at_ms"]} for r in _events(source)]
+    final_ms = events[-1]["at_ms"]
+    late = [{**r, "at_ms": final_ms + 100} for r in events[:-1]]
+    return _renumber([events[-1], *late])
 
 
 def replay_disconnect(source: list[dict]) -> list[dict]:
@@ -539,9 +718,9 @@ def replay_disconnect(source: list[dict]) -> list[dict]:
     first, rest = shots[0], shots[1:]
     last_ms = rest[-1]["at_ms"] if rest else first["at_ms"]
     out = [first, {"at_ms": first["at_ms"] + 200, "kind": "transport", "action": "disconnect"}]
-    out += [{**r, "delivered": False} for r in rest]
+    out += [{**r, "delivered": False, "emitted_at_ms": r["at_ms"]} for r in rest]
     out.append({"at_ms": last_ms + 3000, "kind": "transport", "action": "reconnect"})
-    out += [{**r, "at_ms": last_ms + 3050} for r in state]
+    out += [{**r, "emitted_at_ms": last_ms + 3050, "at_ms": last_ms + 3050} for r in state]
     return _renumber([{"delivered": True, **r} for r in out])
 
 

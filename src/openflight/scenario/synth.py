@@ -72,13 +72,38 @@ def ops_noise_capture(*, seed: int, host_timestamp: float) -> IQCapture:
     )
 
 
+NOISE_COUNTS = 6.0
+N_ADC_SAMPLES = 128
+# Assumed, not measured: the real per-chirp signal-to-noise ratio is unknown
+# until hardware captures exist. See docs/development/scenario-player.md.
+DEFAULT_SNR_DB = 30.0
+FFT_SCALE = 0.25
+# The first version of this generator: 400-count tones and an unscaled FFT,
+# which drives the int16 output into its end stops.
+SATURATING_AMPLITUDE = 400.0
+SATURATING_FFT_SCALE = 1.0
+
+
+def amplitude_for_snr(snr_db: float, noise: float = NOISE_COUNTS) -> float:
+    """Tone amplitude giving ``snr_db`` per chirp and receiver after the range FFT."""
+    return float(noise * np.sqrt(2.0 * 10.0 ** (snr_db / 10.0) / N_ADC_SAMPLES))
+
+
+def iq16_endpoints(dump: bytes) -> int:
+    """How many I or Q components of a dump sit on an int16 end stop."""
+    _meta, cube = parse_dump(dump)
+    return int(sum(np.isin(part, (-32768, 32767)).sum() for part in (cube.real, cube.imag)))
+
+
 def iwr_raw_dump(  # pylint: disable=too-many-arguments,too-many-locals
     *,
     speed_ms: float,
     launch_deg: float,
     seed: int,
     image_gain: float = 0.0,
-    noise: float = 6.0,
+    snr_db: float | None = None,
+    amplitude: float | None = None,
+    noise: float = NOISE_COUNTS,
     n_frames: int = 18,
     n_loops: int = 12,
     frame_period_us: int = 4000,
@@ -86,10 +111,14 @@ def iwr_raw_dump(  # pylint: disable=too-many-arguments,too-many-locals
 ) -> bytes:
     """Three-transmitter raw ADC dump of one point target leaving the tee.
 
-    ``image_gain`` adds a floor reflection of that relative strength.
+    ``image_gain`` adds a floor reflection of that relative strength. Signal
+    level is set by ``snr_db`` (per chirp and receiver, after the range FFT)
+    or directly by ``amplitude`` in ADC counts.
     """
+    if amplitude is None:
+        amplitude = amplitude_for_snr(DEFAULT_SNR_DB if snr_db is None else snr_db, noise)
     rng = np.random.default_rng(seed)
-    n_tx, n_samples = 3, 128
+    n_tx, n_samples = 3, N_ADC_SAMPLES
     res = RANGE_SPAN_M / n_samples
     cube = np.zeros((n_frames, n_tx * n_loops, 4, n_samples), dtype=complex)
     samples = np.arange(n_samples)
@@ -114,18 +143,25 @@ def iwr_raw_dump(  # pylint: disable=too-many-arguments,too-many-locals
             doppler = np.exp(1j * 4 * np.pi * disp / LAM)
             tdm = np.exp(1j * 4 * np.pi * speed_ms * TX2_VERTICAL_TDM_TAU_S / LAM)
             for rx in range(4):
-                cube[slot, n_tx * loop, rx] = 400.0 * doppler * chip[rx] * tone
-                cube[slot, n_tx * loop + n_tx - 1, rx] = 400.0 * doppler * chip[4 + rx] * tdm * tone
+                cube[slot, n_tx * loop, rx] = amplitude * doppler * chip[rx] * tone
+                cube[slot, n_tx * loop + n_tx - 1, rx] = (
+                    amplitude * doppler * chip[4 + rx] * tdm * tone
+                )
     cube += rng.standard_normal(cube.shape) * noise + 1j * rng.standard_normal(cube.shape) * noise
     return pack_dump(
         cube, n_tx=n_tx, trigger_frame=trigger_frame, version=3, frame_period_us=frame_period_us
     )
 
 
-def iwr_snapshot_dump(raw: bytes, *, n_bins: int = 53) -> bytes:
-    """Convert a raw ADC dump to the per-frame range-window format the firmware ships."""
+def iwr_snapshot_dump(raw: bytes, *, n_bins: int = 53, fft_scale: float = FFT_SCALE) -> bytes:
+    """Convert a raw ADC dump to the per-frame range-window format the firmware ships.
+
+    The FFT is rectangular, as in the firmware (its HWA window is disabled).
+    ``fft_scale`` stands in for the firmware's fixed-point scaling, which this
+    model does not reproduce; the default keeps every value inside int16.
+    """
     meta, cube = parse_dump(raw)
-    rfft = np.fft.fft(cube, axis=-1)
+    rfft = np.fft.fft(cube, axis=-1) * fft_scale
     n_frames = meta["n_frames"]
     third = n_frames // 3
     chronological = (20,) * third + (32,) * third + (47,) * (n_frames - 2 * third)

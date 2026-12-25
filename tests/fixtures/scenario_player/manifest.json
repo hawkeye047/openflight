@@ -10,12 +10,13 @@
   "raw": [
    "sound trigger and GPIO edge",
    "serial transport to both radars",
-   "the OPS243 capture loop, including trigger acceptance and rejection",
+   "trigger acceptance and rejection, and the capture loop itself except in raw_loop_normal and raw_ops_noise_only, which run it after a stand-in trigger",
    "IWR6843 firmware, UART dump and capture matching by timestamp",
    "camera capture",
    "inclinometer",
    "session logging to disk",
    "real clutter, hands, shaft, club head and net (the signal is one point target)",
+   "the real signal level and the firmware's fixed-point scaling, both unknown: signal-to-noise ratio is an assumed input and saturation only occurs where named",
    "the horizontal (TX2) channel, which the synthetic signal does not model"
   ],
   "replayed": [
@@ -24,7 +25,7 @@
   ]
  },
  "origin": "synthetic",
- "player_version": "1",
+ "player_version": "2",
  "scenarios": [
   {
    "description": "Clean 45 m/s ball at 18 degrees; both radars agree",
@@ -45,7 +46,25 @@
    "name": "raw_floor_reflection"
   },
   {
-   "description": "Speed radar reads 130 mph, angle radar sees a 100.7 mph target; raw ADC dump, so recovery cannot run",
+   "description": "As raw_normal_iron with the angle-radar output driven into its int16 end stops",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_saturated_control"
+  },
+  {
+   "description": "As raw_floor_reflection with the same saturation",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_saturated_floor_reflection"
+  },
+  {
+   "description": "Speed radar reads 110 mph against a 100.7 mph target: inside the 15% gate, so no recovery",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_speed_within_tolerance"
+  },
+  {
+   "description": "Speed radar reads 130 mph against a 100.7 mph target; raw ADC dump, so no recovery",
    "kind": "raw",
    "level": 1,
    "name": "raw_speed_dispute_adc_dump"
@@ -57,7 +76,19 @@
    "name": "raw_speed_dispute_snapshot_dump"
   },
   {
-   "description": "Accepted trigger, speed-radar buffer holds only noise",
+   "description": "Speed radar reads 150 mph against the same 100.7 mph target, at a strong signal",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_speed_dispute_multi_channel"
+  },
+  {
+   "description": "Clean shot through the real capture loop: diagnostics and processing states included",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_loop_normal"
+  },
+  {
+   "description": "Trigger fired, speed-radar buffer holds only noise; through the real capture loop",
    "kind": "raw",
    "level": 1,
    "name": "raw_ops_noise_only"
@@ -121,6 +152,12 @@
    "kind": "injected",
    "level": 2,
    "name": "injected_delayed_result"
+  },
+  {
+   "description": "The angle-radar worker misses the 20 second deadline; its late result is discarded",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_enrichment_deadline"
   },
   {
    "description": "More shots than the enrichment queue holds; the real skip path fires",
