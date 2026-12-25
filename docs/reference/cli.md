@@ -96,7 +96,7 @@ Carry model and spin handling.
 | --- | --- | --- |
 | `--ballistics` | flag | Use the physics-based carry simulator (drag + Magnus, RK4). This is the default; shots without a vertical launch angle fall back to the legacy table estimator. |
 | `--no-ballistics` | flag | Disable the physics simulator and use the legacy carry table for all shots. |
-| `--allow-track-speed-warning` | flag | Use an accepted IWR6843 launch angle even when its range-track speed still disagrees with OPS ball speed after the recovery search. Off by default: the angle is logged and withheld from the shot. See [OPS-guided recovery](../iwr6843/low-confidence-recovery.md) |
+| `--allow-track-speed-warning` | flag | Use an accepted IWR6843 launch angle even when its range-track speed still disagrees with OPS ball speed after the recovery search. Off by default: the angle is logged and withheld from the shot. Exempts that one status only; an unrecognised accepted status stays withheld. See [OPS-guided recovery](../iwr6843/low-confidence-recovery.md) |
 | `--calculated-spin` | flag | Replace radar-measured spin with the kinematic estimate (170*v*sin(LA)^1.2) when the launch angle was measured. The 24 GHz OPS return carries no usable spin line (see src/openflight/spin_estimate.py); the measured value is kept in spin_rpm_measured for offline scoring |
 
 ## Swing speed

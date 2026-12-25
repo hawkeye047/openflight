@@ -224,6 +224,10 @@ class Shot:
     # Raw OPS radial ball speed, kept when the cosine correction rewrites
     # ball_speed_mph (radar bin anchoring must keep using the radial value)
     ball_speed_raw_mph: Optional[float] = None
+    # Fork-only, additive. Evidence behind the vertical radar angle and the
+    # inputs to the ball-speed correction. None when not recorded.
+    launch_angle_vertical_quality: Optional[dict] = None
+    ball_speed_correction: Optional[dict] = None
     peak_magnitude: Optional[float] = None
     readings: List[SpeedReading] = field(default_factory=list)
     club: ClubType = ClubType.DRIVER
@@ -467,6 +471,14 @@ class Shot:
             "spin_phase_confirmed": self.spin_phase_confirmed,
             "spin_rejection_reason": self.spin_rejection_reason,
             "carry_spin_adjusted": self.carry_spin_adjusted,
+            "launch_angle_vertical_quality": (
+                dict(self.launch_angle_vertical_quality)
+                if self.launch_angle_vertical_quality is not None
+                else None
+            ),
+            "ball_speed_correction": (
+                dict(self.ball_speed_correction) if self.ball_speed_correction is not None else None
+            ),
         }
 
 

@@ -42,3 +42,88 @@ def launch_angle_withheld_reason(measurement) -> str | None:
     if status in CORROBORATED_STATUSES or status in LOWER_CONFIDENCE_STATUSES:
         return None
     return f"unrecognised_accepted_status:{status}"
+
+
+RADAR_QUALITY_SCHEMA = 1
+
+# What the runtime's second pass did, read from the status label alone. A status
+# that is not listed has an unknown recovery history.
+_RECOVERY_BY_STATUS = {
+    "accepted": "none",
+    "accepted_ops_guided": "ops_guided",
+    "accepted_ops_guided_single_channel": "ops_guided",
+    "accepted_low_confidence_recovery": "impact_time",
+    UNRESOLVED_TRACK_SPEED_STATUS: "unresolved",
+}
+
+
+def _channel_support(measurement) -> str:
+    """How many channels the angle rests on, from the result's own evidence.
+
+    ``single_channel`` and ``channels_used`` are set independently of the
+    status, so an ``accepted`` first-pass result can rest on one channel.
+    Evidence that is absent or disagrees with itself is reported as such and
+    is never read as corroboration.
+    """
+    single = getattr(measurement, "single_channel", None)
+    channels = getattr(measurement, "channels_used", None)
+    if getattr(measurement, "angle_deg", None) is None:
+        return "unknown"  # no angle, so there is nothing for a channel to support
+    if not isinstance(single, bool) or channels is None:
+        return "unknown"
+    count = len(channels)
+    if single and count == 1:
+        return "single"
+    if not single and count >= 2:
+        return "multiple"
+    return "conflicting"
+
+
+def radar_quality(
+    measurement,
+    *,
+    outcome: str,
+    reason: str | None = None,
+    ops_ball_speed_mph: float | None = None,
+    speed_warning_overridden: bool = False,
+) -> dict:
+    """Evidence behind the vertical radar angle, for the fork's shot event.
+
+    ``outcome`` is what the server did with the result: ``used``,
+    ``withheld``, ``rejected``, ``no_measurement``, ``no_capture``,
+    ``invalid_capture`` or ``processing_failed``. This records evidence only.
+    It does not decide whether a consumer may show a carry.
+    """
+    quality: dict = {
+        "schema": RADAR_QUALITY_SCHEMA,
+        "outcome": outcome,
+        "reason": reason,
+        "status": None,
+        "angle_deg": None,
+        "single_channel": None,
+        "channels_used": None,
+        "channel_support": "unknown",
+        "component_std_deg": None,
+        "n_frames": None,
+        "recovery": None,
+        "track_speed_mph": None,
+        "ops_ball_speed_mph": ops_ball_speed_mph,
+        "speed_warning_overridden": speed_warning_overridden,
+    }
+    if measurement is None:
+        return quality
+    status = getattr(measurement, "status", None)
+    single = getattr(measurement, "single_channel", None)
+    channels = getattr(measurement, "channels_used", None)
+    quality.update(
+        status=status,
+        angle_deg=getattr(measurement, "angle_deg", None),
+        single_channel=single if isinstance(single, bool) else None,
+        channels_used=list(channels) if channels is not None else None,
+        channel_support=_channel_support(measurement),
+        component_std_deg=getattr(measurement, "component_std_deg", None),
+        n_frames=getattr(measurement, "n_frames", None),
+        recovery=_RECOVERY_BY_STATUS.get(status) if isinstance(status, str) else None,
+        track_speed_mph=getattr(measurement, "track_speed_mph", None),
+    )
+    return quality

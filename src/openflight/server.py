@@ -42,7 +42,11 @@ from .clubs.physics import (
     get_club_physics,
     get_club_simulation_profile,
 )
-from .iwr6843_eligibility import launch_angle_withheld_reason
+from .iwr6843_eligibility import (
+    UNRESOLVED_TRACK_SPEED_REASON,
+    launch_angle_withheld_reason,
+    radar_quality,
+)
 from .kld7.radc import DEFAULT_RADC_HORIZONTAL_ANGLE_LIMIT_DEG
 from .launch_monitor import SPIN_CONFIDENCE_HIGH, SPIN_CONFIDENCE_RELIABLE, Shot, summarize_shots
 from .ops243 import (
@@ -964,7 +968,8 @@ ball_speed_correction_distance_ft = 5.5
 ball_speed_correction_ball_above_radar_ft = -4.0 / 12.0
 calculated_spin_enabled = False
 # An accepted TI angle whose track speed still disagrees with OPS after the
-# recovery search is withheld from the shot unless this is turned off.
+# recovery search is withheld from the shot. Turning this off exempts that
+# one named warning only; any other withheld reason still applies.
 withhold_unresolved_track_speed = True
 
 
@@ -2957,7 +2962,25 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 ),
             )
 
+        raw_ops_speed = shot.ball_speed_mph
+        withheld_reason = launch_angle_withheld_reason(measurement) if measurement else None
+        speed_warning_overridden = (
+            withheld_reason == UNRESOLVED_TRACK_SPEED_REASON and not withhold_unresolved_track_speed
+        )
+        if speed_warning_overridden:
+            withheld_reason = None
+
+        def record_quality(outcome: str, reason: str | None = None) -> None:
+            shot.launch_angle_vertical_quality = radar_quality(
+                measurement,
+                outcome=outcome,
+                reason=reason,
+                ops_ball_speed_mph=raw_ops_speed,
+                speed_warning_overridden=speed_warning_overridden,
+            )
+
         if capture is None:
+            record_quality("no_capture", "no capture matched the OPS impact timestamp")
             logger.warning("[SERVER] IWR6843 capture timed out; preserving OPS shot")
             _emit_iwr6843_trigger_status(
                 shot,
@@ -2965,6 +2988,7 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 reason="no capture matched the OPS impact timestamp",
             )
         elif not capture.valid:
+            record_quality("invalid_capture", capture.error or "invalid IWR6843 capture")
             logger.warning(
                 "[SERVER] IWR6843 capture #%d failed: %s; preserving OPS shot",
                 capture.sequence,
@@ -2976,19 +3000,15 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 reason=capture.error or "invalid IWR6843 capture",
             )
         elif measurement is None:
+            record_quality("no_measurement", "no LCMF measurement")
             logger.warning("[SERVER] IWR6843 capture had no LCMF measurement")
             _emit_iwr6843_trigger_status(
                 shot,
                 state="rejected",
                 reason="no LCMF measurement",
             )
-        elif measurement.accepted and (
-            withheld_reason := (
-                launch_angle_withheld_reason(measurement)
-                if withhold_unresolved_track_speed
-                else None
-            )
-        ):
+        elif measurement.accepted and withheld_reason:
+            record_quality("withheld", withheld_reason)
             # The angle and its status stay in the iwr6843_capture log entry
             # written above. The shot keeps its OPS speed and falls back to the
             # same estimated angle as any other withheld radar result.
@@ -3005,6 +3025,7 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 angle_deg=measurement.angle_deg,
             )
         elif measurement.accepted:
+            record_quality("used")
             shot.launch_angle_vertical = measurement.angle_deg
             # Device-level provenance is retained in iwr6843_capture. The
             # public Shot contract uses "radar" for all measured radar angles.
@@ -3044,6 +3065,7 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 angle_deg=measurement.angle_deg,
             )
         else:
+            record_quality("rejected", measurement.status)
             logger.warning(
                 "[SERVER] IWR6843 LCMF-v1 withheld angle: %s",
                 measurement.status,
@@ -3092,6 +3114,12 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                     club_path.n_frames,
                 )
     except Exception as error:  # pylint: disable=broad-exception-caught
+        shot.launch_angle_vertical_quality = radar_quality(
+            None,
+            outcome="processing_failed",
+            reason=type(error).__name__,
+            ops_ball_speed_mph=shot.ball_speed_mph,
+        )
         logger.warning("[SERVER] IWR6843 processing error: %s", error, exc_info=True)
         log_session_error(
             "IWR6843 shot processing failed",
@@ -3770,9 +3798,22 @@ def _finalize_shot_detected(
     # Ball-speed cosine correction: the OPS reads the radial component of
     # a ball departing at the launch angle. Applied AFTER the K-LD7 (which
     # must anchor to the radial speed) and BEFORE carry/ballistics.
+    if not ball_speed_correction_enabled:
+        shot.ball_speed_correction = {"applied": False, "reason": "disabled"}
+    elif shot.launch_angle_vertical is None:
+        shot.ball_speed_correction = {"applied": False, "reason": "no_launch_angle"}
     if ball_speed_correction_enabled and shot.launch_angle_vertical is not None:
         raw_speed = shot.ball_speed_mph
         shot.ball_speed_raw_mph = raw_speed
+        shot.ball_speed_correction = {
+            "applied": True,
+            "method": "cosine",
+            "radial_mph": raw_speed,
+            "launch_angle_deg": shot.launch_angle_vertical,
+            "launch_angle_source": shot.launch_angle_vertical_source,
+            "ball_distance_ft": ball_speed_correction_distance_ft,
+            "ball_above_radar_ft": ball_speed_correction_ball_above_radar_ft,
+        }
         shot.ball_speed_mph = correct_ball_speed(
             raw_speed,
             shot.launch_angle_vertical,
@@ -5450,7 +5491,8 @@ def main():
             "Use an accepted IWR6843 launch angle even when its range-track "
             "speed still disagrees with OPS ball speed after the recovery "
             "search (status accepted_track_speed_warning). Off by default: "
-            "the angle is logged and withheld from the shot"
+            "the angle is logged and withheld from the shot. Exempts that "
+            "one status only"
         ),
     )
     parser.add_argument(
