@@ -72,9 +72,11 @@ def _channel_support(measurement) -> str:
     if not isinstance(single, bool) or not isinstance(channels, (list, tuple)):
         return "unknown"
     names = list(channels)
-    # Names must be distinct, non-empty strings. A repeated or blank name is
-    # malformed evidence, not a second channel.
-    if any(not isinstance(n, str) or not n.strip() for n in names) or len(set(names)) != len(names):
+    # Names must be distinct, non-empty strings with no surrounding whitespace.
+    # A repeated, blank or padded name ("two8" and "two8 ") is malformed
+    # evidence, not a second channel.
+    malformed = any(not isinstance(n, str) or not n or n != n.strip() for n in names)
+    if malformed or len(set(names)) != len(names):
         return "conflicting"
     count = len(names)
     if single and count == 1:

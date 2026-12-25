@@ -252,6 +252,10 @@ class TestChannelEvidence:
             (None, ["a", "b"], "unknown"),
             ("no", ["a", "b"], "unknown"),
             (False, None, "unknown"),
+            (False, ["two8", "two8 "], "conflicting"),  # padded copy of one name
+            (False, ["two8", " two8"], "conflicting"),
+            (False, ["two8", "four4\t"], "conflicting"),  # padding alone is malformed
+            (True, ["two8 "], "conflicting"),
             (False, ["a", "a"], "conflicting"),  # one name twice is not two channels
             (False, ["a", ""], "conflicting"),
             (False, ["a", "  "], "conflicting"),
