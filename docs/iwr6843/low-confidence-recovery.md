@@ -48,6 +48,81 @@ that result is not claimed here because it changed with the random seed.
   `accepted_track_speed_warning`; a rejected baseline remains rejected.
 - Any recovery exception preserves the baseline rather than losing the shot.
 
+## Carry eligibility in this fork
+
+`accepted_track_speed_warning` means the recovery search found nothing: the TI
+range-track speed still differs from OPS ball speed by more than 15%, the track
+speed needed for the comparison is missing, or the search itself failed. The
+runtime keeps that first-pass angle visible under the warning label.
+
+The server does not use such an angle for the shot. It is treated like any
+other withheld radar result:
+
+- The shot keeps its OPS ball speed and raw speed.
+- `launch_angle_vertical` falls back to the estimate, with source `estimated`.
+  The ball-speed cosine correction then uses that estimate, and calculated
+  spin does not run because it requires a measured angle.
+- The withheld angle and its status remain in the `iwr6843_capture` log entry,
+  and the trigger status row reports `rejected` with reason
+  `track_speed_disagreement_unresolved` and the angle.
+- An accepted status the server does not recognise is withheld the same way.
+
+Other accepted results (`accepted`, `accepted_ops_guided`,
+`accepted_ops_guided_single_channel`, `accepted_low_confidence_recovery`) are
+used as before. `--allow-track-speed-warning` exempts the one named warning
+and nothing else: an unrecognised accepted status stays withheld with the flag
+set.
+
+A result object with no `status` attribute at all is still used. That path
+exists only for callers and test doubles that predate statuses; the real
+estimator always sets one. Such a result reports no status, no recovery
+history and unknown channel support, so it claims no corroboration.
+
+This is a gate on an existing label and adds no recovery logic. How often the
+warning occurs on real captures has not been measured here.
+
+## Radar-quality evidence on the shot event (fork only)
+
+**The status does not say how many channels support an angle.** The estimator
+sets `status` and `single_channel` independently, so a first-pass `accepted`
+result can rest on one channel: either only one channel measured anything, or
+two disagreed and the worse-conditioned one was dropped. Both publish as
+`radar`, at lower confidence.
+
+The fork's shot event therefore carries two additive fields. Every existing
+key and value is unchanged, and both fields are `null` when not recorded.
+
+`launch_angle_vertical_quality`:
+
+| Key | Meaning |
+|---|---|
+| `schema` | `1` |
+| `outcome` | `used`, `withheld`, `rejected`, `no_measurement`, `no_capture`, `invalid_capture` or `processing_failed`. `null` for the whole field when no angle radar is configured |
+| `reason` | Why the angle was not used, or `null` |
+| `status` | The estimator's status, verbatim |
+| `angle_deg` | The radar's angle, whether or not it was used |
+| `single_channel`, `channels_used`, `component_std_deg`, `n_frames` | The estimator's own channel evidence |
+| `channel_support` | `multiple`, `single`, `conflicting` (the flag and the list disagree) or `unknown` |
+| `recovery` | `none`, `ops_guided`, `impact_time`, `unresolved`, or `null` for an unrecognised status |
+| `track_speed_mph`, `ops_ball_speed_mph` | The two speeds the runtime compared |
+| `speed_warning_overridden` | `true` when `--allow-track-speed-warning` let a disputed angle through |
+
+`ball_speed_correction`:
+
+| Key | Meaning |
+|---|---|
+| `applied` | Whether the cosine correction ran |
+| `reason` | `disabled` or `no_launch_angle` when it did not |
+| `radial_mph` | The uncorrected OPS reading. On the shot event it is rounded exactly like `ball_speed_raw_mph`, so the two are always equal |
+| `launch_angle_deg`, `launch_angle_source` | The angle that corrected the speed and where it came from |
+| `ball_distance_ft`, `ball_above_radar_ft` | The geometry used |
+
+These fields record evidence. They do not change `launch_angle_vertical`, its
+source or confidence, or upstream's `carry_spin_adjusted`. Whether a consumer
+shows a carry is its own decision. Serialized examples for every outcome are
+in `tests/fixtures/radar_quality/`. One of them, `accepted_two_channels_unrounded`, uses values that do not
+land on round numbers, as real captures do not.
+
 ## Validation
 
 On the August 9 TrackMan-aligned corpus, the live trigger policy leaves the
