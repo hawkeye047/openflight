@@ -42,6 +42,7 @@ from .clubs.physics import (
     get_club_physics,
     get_club_simulation_profile,
 )
+from .iwr6843_eligibility import launch_angle_withheld_reason
 from .kld7.radc import DEFAULT_RADC_HORIZONTAL_ANGLE_LIMIT_DEG
 from .launch_monitor import SPIN_CONFIDENCE_HIGH, SPIN_CONFIDENCE_RELIABLE, Shot, summarize_shots
 from .ops243 import (
@@ -962,6 +963,9 @@ ball_speed_correction_enabled = False
 ball_speed_correction_distance_ft = 5.5
 ball_speed_correction_ball_above_radar_ft = -4.0 / 12.0
 calculated_spin_enabled = False
+# An accepted TI angle whose track speed still disagrees with OPS after the
+# recovery search is withheld from the shot unless this is turned off.
+withhold_unresolved_track_speed = True
 
 
 def shot_to_dict(shot: Shot) -> dict:
@@ -2977,6 +2981,28 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
                 shot,
                 state="rejected",
                 reason="no LCMF measurement",
+            )
+        elif measurement.accepted and (
+            withheld_reason := (
+                launch_angle_withheld_reason(measurement)
+                if withhold_unresolved_track_speed
+                else None
+            )
+        ):
+            # The angle and its status stay in the iwr6843_capture log entry
+            # written above. The shot keeps its OPS speed and falls back to the
+            # same estimated angle as any other withheld radar result.
+            logger.warning(
+                "[SERVER] IWR6843 angle %.2f° withheld: %s (status=%s)",
+                measurement.angle_deg,
+                withheld_reason,
+                getattr(measurement, "status", None),
+            )
+            _emit_iwr6843_trigger_status(
+                shot,
+                state="rejected",
+                reason=withheld_reason,
+                angle_deg=measurement.angle_deg,
             )
         elif measurement.accepted:
             shot.launch_angle_vertical = measurement.angle_deg
@@ -5418,6 +5444,16 @@ def main():
         ),
     )
     parser.add_argument(
+        "--allow-track-speed-warning",
+        action="store_true",
+        help=(
+            "Use an accepted IWR6843 launch angle even when its range-track "
+            "speed still disagrees with OPS ball speed after the recovery "
+            "search (status accepted_track_speed_warning). Off by default: "
+            "the angle is logged and withheld from the shot"
+        ),
+    )
+    parser.add_argument(
         "--calculated-spin",
         action="store_true",
         help=(
@@ -5573,6 +5609,8 @@ def main():
     _VERTICAL_RADAR_GATE_BYPASS = args.kld7_vertical_raw
     global calculated_spin_enabled
     calculated_spin_enabled = args.calculated_spin
+    global withhold_unresolved_track_speed
+    withhold_unresolved_track_speed = not args.allow_track_speed_warning
     ballistics_enabled = args.ballistics
     battery_provider = args.battery
     profile_store = ProfileStore(args.profiles_path)

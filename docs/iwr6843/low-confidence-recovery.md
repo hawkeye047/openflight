@@ -48,6 +48,34 @@ that result is not claimed here because it changed with the random seed.
   `accepted_track_speed_warning`; a rejected baseline remains rejected.
 - Any recovery exception preserves the baseline rather than losing the shot.
 
+## Carry eligibility in this fork
+
+`accepted_track_speed_warning` means the recovery search found nothing: the TI
+range-track speed still differs from OPS ball speed by more than 15%, the track
+speed needed for the comparison is missing, or the search itself failed. The
+runtime keeps that first-pass angle visible under the warning label.
+
+The server does not use such an angle for the shot. It is treated like any
+other withheld radar result:
+
+- The shot keeps its OPS ball speed and raw speed.
+- `launch_angle_vertical` falls back to the estimate, with source `estimated`.
+  The ball-speed cosine correction then uses that estimate, and calculated
+  spin does not run because it requires a measured angle.
+- The withheld angle and its status remain in the `iwr6843_capture` log entry,
+  and the trigger status row reports `rejected` with reason
+  `track_speed_disagreement_unresolved` and the angle.
+- An accepted status the server does not recognise is withheld the same way.
+
+Corroborated results (`accepted`, `accepted_ops_guided`) and lower-confidence
+results (`accepted_ops_guided_single_channel`,
+`accepted_low_confidence_recovery`) are unchanged. `--allow-track-speed-warning`
+restores the previous behaviour.
+
+This is a gate on an existing label. It adds no recovery logic and no field to
+the public shot event. How often the warning occurs on real captures has not
+been measured here.
+
 ## Validation
 
 On the August 9 TrackMan-aligned corpus, the live trigger policy leaves the
