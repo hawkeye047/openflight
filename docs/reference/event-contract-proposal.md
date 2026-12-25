@@ -18,15 +18,20 @@ This proposal adds them without changing anything an existing consumer reads.
 | Behaviour | Where |
 | --- | --- |
 | `shot` is emitted as soon as OPS metrics exist, with `pending: {"iwr6843": true, "camera": true}` when slow hardware is still working | `_emit_initial_ops_shot` |
-| `shot_update` follows with the finished shot and `pending: {}` | `_finalize_shot_detected` |
+| `shot_update` follows with the finished shot. It carries **no `pending` key at all**, so nothing on the wire says it is the last | `_finalize_shot_detected` |
 | With no slow hardware, one `shot` is the whole story | `on_shot_detected` |
-| If the enrichment queue is full or a 20 second deadline passes, `shot_update` carries `enrichment: {"status": "skipped", "reason": ...}` and the shot is finished on OPS data alone. A late hardware result is discarded | `_emit_ops_enrichment_skipped`, `_SHOT_ENRICHMENT_DEADLINE_S` |
+| If the enrichment queue is full or a 20 second deadline passes, a `shot_update` carries `pending: {}` and `enrichment: {"status": "skipped", "reason": ...}`. **A second `shot_update` for the same shot follows** when it is finalized on OPS data, with a speed corrected by the table angle and no marker tying it to the first. A late hardware result is discarded | `_emit_ops_enrichment_skipped`, `_SHOT_ENRICHMENT_DEADLINE_S` |
 | `session_state` sends every stored shot on connect and on request | `_session_state_payload` |
 | `session_cleared` and `shot_deleted` remove rows. A shot is addressed by its timestamp | `apply_clear_session`, `apply_delete_shot` |
 | `trigger_diagnostic` and `trigger_status` describe trigger handling for the debug screen | `_emit_iwr6843_trigger_status` and others |
 | A `session_uuid` is created once per logging session, and (in fork PR #2) a per-session `trigger_id` is written to the session log. **Neither is on the WebSocket** | `session_logger.py`; `launch_monitor.py`: "not part of the websocket payload" |
 | A server restart loses in-flight shots silently | no handling |
 | Mock shots carry `mode: "mock"` inside the shot, which `shot_to_dict` then removes from the event | `shot_to_dict` |
+| An accepted trigger whose buffer yields no shot produces no public event | observed with the scenario player |
+
+The statements about `pending`, the two updates for a skipped shot and the silent trigger were
+observed by running the real pipeline with the scenario player (`claude/scenario-player`,
+fixtures `injected_two_channels`, `injected_enrichment_queue_full` and `raw_ops_noise_only`).
 
 ## Principles
 
@@ -85,8 +90,9 @@ on each entry of `session_state.shots`:
 | `raw_buffer` | `stored`: the OPS rolling buffer for this trigger is on disk. `not_stored`: it was captured and processed but not kept. `missing`: the radar returned no buffer. `invalid`: a buffer arrived and could not be parsed |
 | `supersedes_revision` | The revision this one replaces, or `null` for revision 1 |
 
-`phase` is the single source of truth for finality. `pending: {}` continues to mean what it means
-today and will agree with it.
+`phase` is the single source of truth for finality. Today nothing is: a final event has no
+`pending` key, a provisional one has a non-empty one, and a skipped shot's two updates cannot be
+told apart. `pending` and `enrichment` are left exactly as they are.
 
 ## 3. Provisional, final and corrected
 
@@ -94,7 +100,7 @@ today and will agree with it.
 | --- | --- |
 | `shot` r1 `provisional` → `shot_update` r2 `final` | The normal two-step result |
 | `shot` r1 `final` | No slow hardware configured |
-| `shot` r1 `provisional` → `shot_update` r2 `final` with `enrichment.status: "skipped"` | Hardware was skipped or timed out. The result is final on OPS data. The reason is in `enrichment` as today |
+| `shot` r1 `provisional` → `shot_update` r2 `provisional` with `enrichment.status: "skipped"` → `shot_update` r3 `final` | Hardware was skipped or timed out. Both updates are sent as today; the revisions and `phase` now order them and mark the last |
 | … `final` → `shot_update` r3 `corrected` | Reserved. The server does not do this today: a late result is discarded. If a later change lets a late result replace a deadline-limited final, it must arrive as `corrected` with a higher revision |
 | `shot` r1 `provisional`, then nothing | The server stopped. See section 6 |
 
