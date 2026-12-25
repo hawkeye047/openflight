@@ -5,6 +5,7 @@ Provides the same interface as LaunchMonitor but uses rolling buffer capture
 and post-processing for higher resolution speed data and spin detection.
 """
 
+import copy
 import logging
 import threading
 import time
@@ -211,6 +212,8 @@ class RollingBufferMonitor:
         self.trigger = create_trigger(trigger_type, **trigger_kwargs)
         # Reserve each trigger's identity when its reply starts arriving.
         self.trigger.reply_context_source = self._reply_context
+        # Refresh the logged settings evidence on every power command attempt.
+        self.radar.commanded_listener = self._report_ops243_settings
 
         self._running = False
         self._capture_thread: Optional[threading.Thread] = None
@@ -392,10 +395,14 @@ class RollingBufferMonitor:
         # Use only the same volatile preparation that sound-mode startup uses.
         pre_trigger_segments = getattr(self.trigger, "pre_trigger_segments", 16)
         logger.warning("[MONITOR] Manual OPS reinitialisation: preparing persisted rolling buffer")
-        self.radar.prepare_persisted_rolling_buffer(
-            pre_trigger_segments=pre_trigger_segments,
-            sample_rate_ksps=self.sample_rate_ksps,
-        )
+        try:
+            self.radar.prepare_persisted_rolling_buffer(
+                pre_trigger_segments=pre_trigger_segments,
+                sample_rate_ksps=self.sample_rate_ksps,
+            )
+        finally:
+            # Whether or not the commands went out, the log must say so.
+            self._report_ops243_settings()
         self.trigger.reset()
         self.start(
             shot_callback=callbacks[0],
@@ -425,6 +432,8 @@ class RollingBufferMonitor:
             "accepted": accepted,
             "reason": reason,
         }
+        # Buffer-only evidence; the published event stays as it was.
+        event.pop("ops243_evidence", None)
         event.setdefault("all_outbound_speeds", [])
         event.setdefault("all_inbound_speeds", [])
 
@@ -491,32 +500,51 @@ class RollingBufferMonitor:
             return None
 
     def _reply_context(self) -> dict:
-        """What the trigger attaches to a reply at its first byte."""
-        return {"trigger_id": self._next_trigger_id()}
+        """What the trigger attaches to a reply at its first byte.
+
+        The settings evidence is taken here so each buffer carries what was
+        commanded when it was captured, not when it was later written.
+        """
+        return {"trigger_id": self._next_trigger_id(), "ops243_evidence": self._ops243_evidence()}
+
+    def _ops243_evidence(self) -> dict:
+        """Snapshot of what was commanded, apart from any readback (never raises).
+
+        A deep copy, so a later command cannot change evidence already taken
+        for a buffer.
+        """
+        try:
+            commanded = copy.deepcopy(getattr(self.radar, "commanded_transmit_power", None))
+        except Exception:  # pylint: disable=broad-exception-caught
+            commanded = None
+        known = isinstance(commanded, dict)
+        return {
+            "ops243_commanded": {
+                "available": known,
+                "transmit_power": commanded if known else None,
+                "sample_rate_hz": self.sample_rate_ksps * 1000,
+                **({} if known else {"reason": "no_transmit_power_command_sent_by_this_process"}),
+            },
+            "ops243_readback": {
+                "available": False,
+                "transmit_power": None,
+                "reason": "readback_not_implemented",
+            },
+        }
 
     def _report_ops243_settings(self):
-        """Tell the session log what was commanded, apart from any readback."""
+        """Write the current settings evidence to the session log (never raises).
+
+        The driver calls this after every transmit-power command attempt, so
+        startup, the config handler and reinitialization all refresh it.
+        """
         try:
             session_logger = get_session_logger()
             if not session_logger:
                 return
-            commanded = getattr(self.radar, "commanded_transmit_power", None)
+            evidence = self._ops243_evidence()
             session_logger.set_ops243_settings(
-                commanded={
-                    "available": isinstance(commanded, dict),
-                    "transmit_power": commanded if isinstance(commanded, dict) else None,
-                    "sample_rate_hz": self.sample_rate_ksps * 1000,
-                    **(
-                        {}
-                        if isinstance(commanded, dict)
-                        else {"reason": "no_transmit_power_command_sent_by_this_process"}
-                    ),
-                },
-                readback={
-                    "available": False,
-                    "transmit_power": None,
-                    "reason": "readback_not_implemented",
-                },
+                commanded=evidence["ops243_commanded"], readback=evidence["ops243_readback"]
             )
         except Exception:  # pylint: disable=broad-exception-caught
             logger.warning("[MONITOR] OPS243 settings report failed", exc_info=True)
@@ -532,6 +560,8 @@ class RollingBufferMonitor:
             # Triggers that do not report a first byte get one here.
             if diag.get("trigger_id") is None:
                 diag["trigger_id"] = self._next_trigger_id()
+            if diag.get("ops243_evidence") is None:
+                diag["ops243_evidence"] = self._ops243_evidence()
             # Use trigger's own edge-to-S! latency if measured,
             # otherwise fall back to wall-clock (includes idle wait + serial transfer)
             latency = diag.pop("trigger_latency_ms", None) or wall_clock_ms
@@ -568,6 +598,7 @@ class RollingBufferMonitor:
                     response_bytes=diagnostic.get("response_bytes", 0),
                     trigger_id=diagnostic.get("trigger_id"),
                     sample_rate_hz=self.sample_rate_ksps * 1000,
+                    ops243_evidence=diagnostic.get("ops243_evidence"),
                 )
         except Exception:
             logger.warning("[MONITOR] Rejected capture logging failed", exc_info=True)
@@ -578,6 +609,7 @@ class RollingBufferMonitor:
         capture: IQCapture,
         ball_speed_mph: Optional[float] = None,
         trigger_id: Optional[int] = None,
+        ops243_evidence: Optional[dict] = None,
     ):
         """Keep the I/Q of a triggered capture that produced no shot (never raises).
 
@@ -597,6 +629,7 @@ class RollingBufferMonitor:
                     sample_rate_hz=self.sample_rate_ksps * 1000,
                     ball_speed_mph=ball_speed_mph,
                     trigger_id=trigger_id,
+                    ops243_evidence=ops243_evidence,
                     first_byte_timestamp=capture.first_byte_timestamp,
                     trigger_timestamp=capture.trigger_timestamp,
                     trigger_timestamp_source=capture.trigger_timestamp_source,
@@ -666,6 +699,7 @@ class RollingBufferMonitor:
                     trigger_diagnostic = {
                         **trigger_diagnostic,
                         "trigger_id": self._next_trigger_id(),
+                        "ops243_evidence": self._ops243_evidence(),
                     }
 
                 # Process capture (FFT + speed/spin extraction)
@@ -697,6 +731,7 @@ class RollingBufferMonitor:
                         "processing_failed",
                         capture,
                         trigger_id=trigger_diagnostic.get("trigger_id"),
+                        ops243_evidence=trigger_diagnostic.get("ops243_evidence"),
                     )
                     self._record_trigger_event(
                         trigger_diagnostic,
@@ -766,6 +801,7 @@ class RollingBufferMonitor:
                         ball_timestamp_source=processed.ball_timestamp_source,
                         trigger_id=trigger_diagnostic.get("trigger_id"),
                         sample_rate_hz=self.sample_rate_ksps * 1000,
+                        ops243_evidence=trigger_diagnostic.get("ops243_evidence"),
                         club_timestamp_ms=processed.club_timestamp_ms,
                         impact_timestamp_ms=processed.impact_timestamp_ms,
                         impact_source=processed.impact_source,
@@ -926,6 +962,7 @@ class RollingBufferMonitor:
                         capture,
                         ball_speed_mph=rejected_speed,
                         trigger_id=trigger_diagnostic.get("trigger_id"),
+                        ops243_evidence=trigger_diagnostic.get("ops243_evidence"),
                     )
                     self._record_trigger_event(
                         trigger_diagnostic,
@@ -950,7 +987,10 @@ class RollingBufferMonitor:
                         logger.warning("[MONITOR] Trigger diagnostics lost", exc_info=True)
                 if capture is not None and not capture_logged:
                     self._log_failed_capture(
-                        "processing_error", capture, trigger_id=trigger_diagnostic.get("trigger_id")
+                        "processing_error",
+                        capture,
+                        trigger_id=trigger_diagnostic.get("trigger_id"),
+                        ops243_evidence=trigger_diagnostic.get("ops243_evidence"),
                     )
                 if capture is not None and not trigger_event_recorded:
                     # If this capture's outcome was already fixed and its

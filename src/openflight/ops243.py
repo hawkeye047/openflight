@@ -211,6 +211,10 @@ class OPS243Radar:
     # Common USB identifiers for OPS243
     VENDOR_IDS = [0x0483]  # STMicroelectronics
 
+    # Class defaults so the evidence helpers work on any instance.
+    commanded_transmit_power: Optional[dict] = None
+    commanded_listener: Optional[Callable[[], None]] = None
+
     def __init__(
         self,
         port: Optional[str] = None,
@@ -236,6 +240,8 @@ class OPS243Radar:
         # Last transmit power this software commanded, or None. See
         # set_transmit_power: a command is not a readback.
         self.commanded_transmit_power: Optional[dict] = None
+        # Called after every transmit-power command attempt, sent or failed.
+        self.commanded_listener: Optional[Callable[[], None]] = None
         self.port = port
         self.baud = baud
         self.uart_baud = uart_baud
@@ -993,10 +999,43 @@ class OPS243Radar:
         """
         if level < 0 or level > 7:
             raise ValueError("Power level must be 0-7")
-        self._send_command(f"P{level}")
-        # What this software sent. Not proof of the radar's state: nothing
-        # here reads the setting back.
-        self.commanded_transmit_power = {"level": level, "command": f"P{level}"}
+        command = f"P{level}"
+        try:
+            reply = self._send_command(command)
+        except Exception as exc:
+            self._note_commanded_power(level, command, "send_failed", error=repr(exc))
+            raise
+        self._note_commanded_power(level, command, "sent", reply=reply)
+
+    def _note_commanded_power(self, level, command, status, reply=None, error=None):
+        """Record what this software tried to command (never raises).
+
+        ``sent`` means the bytes were written without error. It is not proof
+        of the radar's state: nothing here reads the setting back, and the
+        radar's reply to the command is kept raw and uninterpreted.
+        ``send_failed`` means the write raised, so the setting in effect is
+        unknown; ``last_sent`` is the last command that did go out.
+        """
+        previous = self.commanded_transmit_power or {}
+        last_sent = (
+            {"level": previous["level"], "command": previous["command"]}
+            if previous.get("status") == "sent"
+            else previous.get("last_sent")
+        )
+        record = {"level": level, "command": command, "status": status}
+        if status == "sent":
+            if isinstance(reply, str):
+                record["radar_reply_raw"] = reply[:200]
+        else:
+            record["error"] = error
+            record["last_sent"] = last_sent
+        self.commanded_transmit_power = record
+        listener = self.commanded_listener
+        if listener:
+            try:
+                listener()
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning("[OPS] Commanded-setting listener failed", exc_info=True)
 
     def enable_peak_averaging(self, enabled: bool = True):
         """

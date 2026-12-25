@@ -124,6 +124,7 @@ class SessionLogger:
         # from what the radar itself reported back.
         self._ops243_commanded: Optional[Dict[str, Any]] = None
         self._ops243_readback: Optional[Dict[str, Any]] = None
+        self._radar_settings_written: Optional[str] = None
 
         # Text of the most recent session-log write error, or None while
         # writes are succeeding. Callers read it to tell the operator.
@@ -193,6 +194,7 @@ class SessionLogger:
         with self._identity_lock:
             self._session_uuid = str(uuid.uuid4())
             self._trigger_counter = 0
+        self._radar_settings_written = None
 
         # Write session start entry
         metadata = SessionMetadata(
@@ -403,11 +405,29 @@ class SessionLogger:
         self._write_radar_settings()
 
     def _write_radar_settings(self):
+        """Write a radar_settings record when the evidence differs from the last one written."""
         if not self.enabled or (self._ops243_commanded is None and self._ops243_readback is None):
             return
-        self._try_write_entry("radar_settings", self._radar_evidence())
+        evidence = self._radar_evidence()
+        fingerprint = json.dumps(evidence, sort_keys=True, default=str)
+        if fingerprint == self._radar_settings_written:
+            return
+        status, _error = self._try_write_entry("radar_settings", evidence)
+        if status == "written":
+            self._radar_settings_written = fingerprint
 
-    def _radar_evidence(self) -> Dict[str, Any]:
+    def _radar_evidence(self, captured: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Settings evidence for a record.
+
+        ``captured`` is the snapshot taken when a buffer was captured and wins
+        over the session's current evidence, which may have changed since.
+        """
+        if isinstance(captured, dict) and "ops243_commanded" in captured:
+            return {
+                "ops243_commanded": captured["ops243_commanded"],
+                "ops243_readback": captured.get("ops243_readback")
+                or {"available": False, "reason": "not_recorded"},
+            }
         return {
             "ops243_commanded": self._ops243_commanded
             or {"available": False, "reason": "not_recorded"},
@@ -689,6 +709,7 @@ class SessionLogger:
         response_bytes: int = 0,
         trigger_id: Optional[int] = None,
         sample_rate_hz: Optional[int] = None,
+        ops243_evidence: Optional[Dict[str, Any]] = None,
     ):
         """Log the raw I/Q of a trigger rejected as not a shot (a neighbour's
         impact, a practice swing) for offline analysis of the rejection.
@@ -713,7 +734,7 @@ class SessionLogger:
             {
                 "trigger_id": trigger_id,
                 "sample_rate_hz": sample_rate_hz,
-                **self._radar_evidence(),
+                **self._radar_evidence(ops243_evidence),
                 "rejected_index": self._stats["rejected_captures_logged"],
                 "trigger_type": trigger_type,
                 "reason": reason,
@@ -743,6 +764,7 @@ class SessionLogger:
         trigger_timestamp_source: Optional[str] = None,
         clock_sync_offset_s: Optional[float] = None,
         trigger_id: Optional[int] = None,
+        ops243_evidence: Optional[Dict[str, Any]] = None,
     ):
         """Log the raw I/Q of an accepted trigger whose processing produced no shot.
 
@@ -772,7 +794,7 @@ class SessionLogger:
             "failed_capture",
             {
                 "trigger_id": trigger_id,
-                **self._radar_evidence(),
+                **self._radar_evidence(ops243_evidence),
                 "failed_index": attempt,
                 "trigger_type": trigger_type,
                 "reason": reason,
@@ -852,6 +874,7 @@ class SessionLogger:
         trigger_id: Optional[int] = None,
         sample_rate_hz: Optional[int] = None,
         ball_timestamp_source: Optional[str] = None,
+        ops243_evidence: Optional[Dict[str, Any]] = None,
     ):
         """
         Log raw rolling buffer capture data for offline analysis.
@@ -923,7 +946,7 @@ class SessionLogger:
                 "trigger_id": trigger_id,
                 "sample_rate_hz": sample_rate_hz,
                 "ball_timestamp_source": ball_timestamp_source,
-                **self._radar_evidence(),
+                **self._radar_evidence(ops243_evidence),
                 "shot_number": shot_number,
                 "sample_time": sample_time,
                 "trigger_time": trigger_time,
