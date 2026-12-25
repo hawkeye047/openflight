@@ -252,6 +252,14 @@ class TestChannelEvidence:
             (None, ["a", "b"], "unknown"),
             ("no", ["a", "b"], "unknown"),
             (False, None, "unknown"),
+            (False, ["a", "a"], "conflicting"),  # one name twice is not two channels
+            (False, ["a", ""], "conflicting"),
+            (False, ["a", "  "], "conflicting"),
+            (False, ["a", None], "conflicting"),
+            (False, ["a", 2], "conflicting"),
+            (True, [""], "conflicting"),
+            (False, ("a", "b"), "multiple"),
+            (False, "ab", "unknown"),  # a bare string is not a list of channels
         ],
     )
     def test_absent_or_inconsistent_evidence_is_never_read_as_corroboration(

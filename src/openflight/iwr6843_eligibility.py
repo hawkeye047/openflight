@@ -69,9 +69,14 @@ def _channel_support(measurement) -> str:
     channels = getattr(measurement, "channels_used", None)
     if getattr(measurement, "angle_deg", None) is None:
         return "unknown"  # no angle, so there is nothing for a channel to support
-    if not isinstance(single, bool) or channels is None:
+    if not isinstance(single, bool) or not isinstance(channels, (list, tuple)):
         return "unknown"
-    count = len(channels)
+    names = list(channels)
+    # Names must be distinct, non-empty strings. A repeated or blank name is
+    # malformed evidence, not a second channel.
+    if any(not isinstance(n, str) or not n.strip() for n in names) or len(set(names)) != len(names):
+        return "conflicting"
+    count = len(names)
     if single and count == 1:
         return "single"
     if not single and count >= 2:
