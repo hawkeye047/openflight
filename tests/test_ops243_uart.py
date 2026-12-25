@@ -374,8 +374,8 @@ class TestReplyReading:
             def read(self, _n):
                 return b""
 
-            def write(self, _data):
-                return 0
+            def write(self, data):
+                return len(data)  # a real port reports the bytes it wrote
 
             def flush(self):
                 pass

@@ -116,6 +116,10 @@ def _parse_ops_clock(response: str) -> Optional[float]:
         return None
 
 
+class IncompleteWriteError(OSError):
+    """The port accepted fewer bytes than the command holds. Never retried here."""
+
+
 class SpeedUnit(Enum):
     """Speed units supported by OPS243-A."""
 
@@ -213,6 +217,7 @@ class OPS243Radar:
 
     # Class defaults so the evidence helpers work on any instance.
     commanded_transmit_power: Optional[dict] = None
+    _last_command_phase: Optional[dict] = None
     commanded_listener: Optional[Callable[[], None]] = None
 
     def __init__(
@@ -549,18 +554,46 @@ class OPS243Radar:
         if not self.serial or not self.serial.is_open:
             raise ConnectionError("Not connected to radar")
 
+        # Which phase the command reached, for callers that keep evidence.
+        # "write" until every byte is confirmed out, then "reply", then "complete".
+        phase = {"command": cmd, "phase": "write", "bytes_expected": 0, "bytes_written": 0}
+        self._last_command_phase = phase
+
         # Clear input buffer
         self.serial.reset_input_buffer()
 
         # Send command
-        self.serial.write(cmd.encode("ascii"))
+        self._write_all(cmd.encode("ascii"), phase)
 
         # For commands that require carriage return
         # Note: S# commands (trigger split) also need \r
         if "=" in cmd or ">" in cmd or "<" in cmd or "#" in cmd:
-            self.serial.write(b"\r")
+            self._write_all(b"\r", phase)
 
-        return self._read_reply().strip()
+        phase["phase"] = "reply"
+        reply = self._read_reply().strip()
+        phase["phase"] = "complete"
+        return reply
+
+    def _write_all(self, payload: bytes, phase: dict) -> None:
+        """Write once and check the count the port reports. Never retries.
+
+        pyserial returns the number of bytes written. A short count means the
+        radar may have received part of a command, so it is an error here and
+        not a success. A port that reports no count (None) leaves the count
+        unverified, which is recorded as such and not treated as complete.
+        """
+        phase["bytes_expected"] += len(payload)
+        written = self.serial.write(payload)
+        if isinstance(written, bool) or not isinstance(written, int):
+            phase["bytes_written"] = None
+            return
+        if phase["bytes_written"] is not None:
+            phase["bytes_written"] += written
+        if written != len(payload):
+            raise IncompleteWriteError(
+                f"wrote {written} of {len(payload)} bytes of {phase['command']!r}"
+            )
 
     def _read_reply(
         self,
@@ -665,8 +698,7 @@ class OPS243Radar:
                 # mid-dump). Abandon the sync; the caller falls back to
                 # first-byte timing. Retrying writes would only re-block.
                 logger.warning(
-                    "[OPS] Clock sync C? write timed out — port jammed, "
-                    "abandoning clock sync"
+                    "[OPS] Clock sync C? write timed out — port jammed, abandoning clock sync"
                 )
                 return False
             buf = ""
@@ -1000,35 +1032,59 @@ class OPS243Radar:
         if level < 0 or level > 7:
             raise ValueError("Power level must be 0-7")
         command = f"P{level}"
+        self._last_command_phase = None
         try:
             reply = self._send_command(command)
         except Exception as exc:
-            self._note_commanded_power(level, command, "send_failed", error=repr(exc))
+            phase = self._last_command_phase or {}
+            if isinstance(exc, IncompleteWriteError):
+                status = "send_incomplete"
+            elif phase.get("phase") == "reply":
+                status = "sent_reply_failed"
+            else:
+                status = "send_failed"
+            self._note_commanded_power(level, status, error=repr(exc), phase=phase)
             raise
-        self._note_commanded_power(level, command, "sent", reply=reply)
+        self._note_commanded_power(level, "sent", reply=reply, phase=self._last_command_phase)
 
-    def _note_commanded_power(self, level, command, status, reply=None, error=None):
+    def _note_commanded_power(self, level, status, *, reply=None, error=None, phase=None):
         """Record what this software tried to command (never raises).
 
-        ``sent`` means the bytes were written without error. It is not proof
-        of the radar's state: nothing here reads the setting back, and the
-        radar's reply to the command is kept raw and uninterpreted.
-        ``send_failed`` means the write raised, so the setting in effect is
-        unknown; ``last_sent`` is the last command that did go out.
+        Nothing here reads the setting back, so no status is proof of the
+        radar's state. The radar's reply is kept raw and uninterpreted.
+
+        - ``sent``: every byte was written and a reply was read.
+        - ``sent_reply_failed``: every byte was written, then reading the
+          reply raised. The command went out whole; what the radar did is
+          unknown.
+        - ``send_incomplete``: the port reported fewer bytes than the
+          command. The radar may hold part of a command; state unknown.
+        - ``send_failed``: the write itself raised; state unknown.
+
+        ``last_sent`` is the last command whose bytes all went out (``sent``
+        or ``sent_reply_failed``). ``write_verified`` is False when the port
+        reported no byte count, so completeness was not checked.
         """
         previous = self.commanded_transmit_power or {}
         last_sent = (
             {"level": previous["level"], "command": previous["command"]}
-            if previous.get("status") == "sent"
+            if previous.get("status") in ("sent", "sent_reply_failed")
             else previous.get("last_sent")
         )
-        record = {"level": level, "command": command, "status": status}
+        phase = phase or {}
+        record = {"level": level, "command": f"P{level}", "status": status}
+        if phase:
+            record["phase"] = phase.get("phase")
+            record["bytes_expected"] = phase.get("bytes_expected")
+            record["bytes_written"] = phase.get("bytes_written")
+            record["write_verified"] = phase.get("bytes_written") is not None
         if status == "sent":
             if isinstance(reply, str):
                 record["radar_reply_raw"] = reply[:200]
         else:
             record["error"] = error
             record["last_sent"] = last_sent
+            record["hardware_state"] = "unknown"
         self.commanded_transmit_power = record
         listener = self.commanded_listener
         if listener:

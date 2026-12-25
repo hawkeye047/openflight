@@ -26,10 +26,16 @@ class FakeSerial:
     def __init__(self):
         self.sent = []
         self.fail = set()
+        self.short = {}  # command -> byte count the port claims to have written
+        self.reply_fail = set()  # commands whose reply read raises
+        self.no_count = False  # an older port that returns None from write()
         self._rx = b""
+        self._reply_broken = False
 
     @property
     def in_waiting(self):
+        if self._reply_broken:
+            raise OSError(5, "Input/output error")
         return len(self._rx)
 
     def read(self, size=1):
@@ -40,7 +46,13 @@ class FakeSerial:
         text = data.decode("ascii")
         if text in self.fail:
             raise OSError(5, "Input/output error")
+        if text in self.short:
+            return self.short[text]  # nothing recorded as sent, no reply
         self.sent.append(text)
+        self._reply_broken = text in self.reply_fail
+        if self.no_count:
+            self._rx += b"{}\n"
+            return None
         if len(text) == 2 and text[0] == "P" and text[1].isdigit():
             self._rx += f'{{"synthetic_reply":"{text}"}}\n'.encode("ascii")
         else:
@@ -249,3 +261,102 @@ def test_reinitialization_that_fails_leaves_the_failed_command_on_record(rig, mo
     commanded = buffer["ops243_commanded"]["transmit_power"]
     assert (commanded["command"], commanded["status"]) == ("P3", "send_failed")
     assert commanded["last_sent"] == {"level": 5, "command": "P5"}
+
+
+def test_a_reply_error_after_a_complete_write_is_not_a_failed_send(rig):
+    """Codex's first case: write(b"P3") returns 2, then reading the reply raises."""
+    rig.startup()
+    server_module.handle_set_radar_config({"transmit_power": 5})
+    rig.serial.reply_fail.add("P6")
+
+    with pytest.raises(OSError):
+        rig.monitor.radar.set_transmit_power(6)
+    commanded = rig.monitor.radar.commanded_transmit_power
+    assert (commanded["command"], commanded["status"]) == ("P6", "sent_reply_failed")
+    assert (commanded["phase"], commanded["bytes_written"], commanded["bytes_expected"]) == (
+        "reply",
+        2,
+        2,
+    )
+    assert commanded["write_verified"] is True
+    assert commanded["hardware_state"] == "unknown"
+    assert "radar_reply_raw" not in commanded
+    assert commanded["last_sent"] == {"level": 5, "command": "P5"}
+    assert rig.serial.sent[-1] == "P6"  # the bytes did go out
+
+    # the buffer captured afterwards carries that evidence unchanged
+    rig.serial.reply_fail.clear()
+    rig.serial._reply_broken = False
+    rig.capture("accepted")
+    buffer = next(e for e in rig.entries() if e["type"] == "rolling_buffer_capture")
+    assert buffer["ops243_commanded"]["transmit_power"] == commanded
+
+    # and a later write failure names P6, not P5, as the last complete command
+    rig.serial.fail.add("P2")
+    with pytest.raises(OSError):
+        rig.monitor.radar.set_transmit_power(2)
+    later = rig.monitor.radar.commanded_transmit_power
+    assert (later["status"], later["phase"], later["bytes_written"]) == ("send_failed", "write", 0)
+    assert later["last_sent"] == {"level": 6, "command": "P6"}
+
+
+def test_a_short_write_is_never_recorded_as_sent(rig):
+    """Codex's second case: write(b"P5") returns 1 of 2, then an empty reply."""
+    rig.startup()  # P3
+    rig.serial.short["P5"] = 1
+
+    server_module.handle_set_radar_config({"transmit_power": 5})
+    commanded = rig.monitor.radar.commanded_transmit_power
+    assert (commanded["command"], commanded["status"]) == ("P5", "send_incomplete")
+    assert (commanded["phase"], commanded["bytes_written"], commanded["bytes_expected"]) == (
+        "write",
+        1,
+        2,
+    )
+    assert "wrote 1 of 2 bytes" in commanded["error"]
+    assert commanded["hardware_state"] == "unknown"
+    assert commanded["last_sent"] == {"level": 3, "command": "P3"}
+    assert server_module.radar_config["transmit_power"] != 5  # config not updated
+    assert rig.serial.sent.count("P5") == 0  # no retry
+
+    rig.capture("accepted", "failed")
+    for entry in [e for e in rig.entries() if e["type"] in BUFFER_TYPES]:
+        assert power(entry) == ("P5", "send_incomplete")
+        assert entry["ops243_commanded"]["transmit_power"]["last_sent"] == {
+            "level": 3,
+            "command": "P3",
+        }
+
+
+@pytest.mark.parametrize("claimed", [0, 1, 3])
+def test_any_count_other_than_the_full_command_is_incomplete(rig, claimed):
+    rig.startup()
+    rig.serial.short["P4"] = claimed
+    with pytest.raises(OSError, match=f"wrote {claimed} of 2 bytes"):
+        rig.monitor.radar.set_transmit_power(4)
+    assert rig.monitor.radar.commanded_transmit_power["status"] == "send_incomplete"
+
+
+def test_a_port_that_reports_no_count_is_sent_but_unverified(rig):
+    rig.startup()
+    rig.serial.no_count = True
+    rig.monitor.radar.set_transmit_power(4)
+    commanded = rig.monitor.radar.commanded_transmit_power
+    assert (commanded["status"], commanded["phase"]) == ("sent", "complete")
+    assert commanded["bytes_written"] is None and commanded["write_verified"] is False
+
+
+def test_a_normal_command_records_a_verified_complete_write(rig):
+    rig.startup()
+    commanded = rig.monitor.radar.commanded_transmit_power
+    assert (commanded["command"], commanded["status"], commanded["phase"]) == (
+        "P3",
+        "sent",
+        "complete",
+    )
+    assert (
+        commanded["bytes_written"],
+        commanded["bytes_expected"],
+        commanded["write_verified"],
+    ) == (2, 2, True)
+    assert "hardware_state" not in commanded and "last_sent" not in commanded
