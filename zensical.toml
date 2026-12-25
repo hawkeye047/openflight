@@ -106,6 +106,7 @@ nav = [
     "development/help-needed.md",
     "development/firmware.md",
     "development/spin-replay.md",
+    "development/waveshare-battery-provider-proposal.md",
     "development/camera-yolo.md",
     "development/color-palette.md",
   ] },
