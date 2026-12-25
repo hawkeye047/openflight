@@ -1,0 +1,154 @@
+{
+ "bypassed": {
+  "injected": [
+   "everything bypassed at level 1",
+   "OPS243 signal processing and shot creation",
+   "the IWR6843 angle estimator",
+   "the runtime's speed cross-check and recovery search",
+   "club-path estimation"
+  ],
+  "raw": [
+   "sound trigger and GPIO edge",
+   "serial transport to both radars",
+   "the OPS243 capture loop, including trigger acceptance and rejection",
+   "IWR6843 firmware, UART dump and capture matching by timestamp",
+   "camera capture",
+   "inclinometer",
+   "session logging to disk",
+   "real clutter, hands, shaft, club head and net (the signal is one point target)",
+   "the horizontal (TX2) channel, which the synthetic signal does not model"
+  ],
+  "replayed": [
+   "everything bypassed at level 2",
+   "the server's shot pipeline: no shot is processed, only recorded events are delivered"
+  ]
+ },
+ "origin": "synthetic",
+ "player_version": "1",
+ "scenarios": [
+  {
+   "description": "Clean 45 m/s ball at 18 degrees; both radars agree",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_normal_iron"
+  },
+  {
+   "description": "Clean 60 m/s ball at 12 degrees",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_normal_fast"
+  },
+  {
+   "description": "As raw_normal_iron with a floor reflection at 0.6 of the direct signal",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_floor_reflection"
+  },
+  {
+   "description": "Speed radar reads 130 mph, angle radar sees a 100.7 mph target; raw ADC dump, so recovery cannot run",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_speed_dispute_adc_dump"
+  },
+  {
+   "description": "Same disagreement on the shipping dump format, where the real recovery search runs",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_speed_dispute_snapshot_dump"
+  },
+  {
+   "description": "Accepted trigger, speed-radar buffer holds only noise",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_ops_noise_only"
+  },
+  {
+   "description": "Angle-radar dump cut in half before processing",
+   "kind": "raw",
+   "level": 1,
+   "name": "raw_truncated_angle_dump"
+  },
+  {
+   "description": "Accepted, two agreeing channels",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_two_channels"
+  },
+  {
+   "description": "Accepted on the first pass with only one channel measured",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_single_channel"
+  },
+  {
+   "description": "Unresolved speed disagreement",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_speed_dispute"
+  },
+  {
+   "description": "Accepted through the low-confidence impact-time recovery",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_impact_time_recovery"
+  },
+  {
+   "description": "Angle radar rejected its own track",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_rejected"
+  },
+  {
+   "description": "No angle-radar capture matched the impact",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_no_capture"
+  },
+  {
+   "description": "Angle-radar dump arrived short",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_invalid_capture"
+  },
+  {
+   "description": "Angle-radar processing raised",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_processing_failed"
+  },
+  {
+   "description": "As injected_two_channels, with the final result 15 seconds after the provisional one",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_delayed_result"
+  },
+  {
+   "description": "More shots than the enrichment queue holds; the real skip path fires",
+   "kind": "injected",
+   "level": 2,
+   "name": "injected_enrichment_queue_full"
+  },
+  {
+   "description": "Each recorded event delivered twice",
+   "kind": "replayed",
+   "level": 3,
+   "name": "replayed_duplicate_delivery",
+   "replays": "injected_two_channels"
+  },
+  {
+   "description": "Final event delivered before the provisional event",
+   "kind": "replayed",
+   "level": 3,
+   "name": "replayed_out_of_order",
+   "replays": "injected_two_channels"
+  },
+  {
+   "description": "Client misses the final event and reconnects to the server's session_state",
+   "kind": "replayed",
+   "level": 3,
+   "name": "replayed_disconnect_before_final",
+   "replays": "injected_two_channels"
+  }
+ ],
+ "warning": "Synthetic. Not evidence of accuracy. Never mix with physical captures."
+}
