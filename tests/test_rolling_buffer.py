@@ -4034,3 +4034,234 @@ class TestPersistentStorageFailure:
         assert [e["reason"] for e in entries if e["type"] == "trigger_event"] == [
             "processing_failed"
         ]
+
+
+class TestTriggerIdentityThroughTheCaptureLoop(TestCaptureAndEventAgreeInTheFile):
+    """Reads the real JSONL written by the real capture loop."""
+
+    @staticmethod
+    def _all(logger):
+        path = logger.session_path
+        logger.end_session()
+        return [json.loads(line) for line in path.read_text().strip().split("\n")]
+
+    def test_failed_capture_and_its_event_share_one_id(self, monkeypatch, tmp_path):
+        logger = self._real_logger(tmp_path)
+
+        self._run(monkeypatch, self._processor(None), logger=logger)
+
+        entries = self._all(logger)
+        keyed = [
+            (e["type"], e["session_uuid"], e["trigger_id"]) for e in entries if "trigger_id" in e
+        ]
+        assert keyed == [
+            ("failed_capture", logger.session_uuid, 1),
+            ("trigger_event", logger.session_uuid, 1),
+        ]
+
+    def test_shot_buffer_event_and_shot_share_one_id(self, monkeypatch, tmp_path):
+        logger = self._real_logger(tmp_path)
+        delivered = []
+
+        self._run(
+            monkeypatch,
+            self._processor(self._processed(ball_timestamp_ms=57.6, ball_timestamp_source="none")),
+            create_shot=lambda _processed: self._shot(),
+            shot_callback=delivered.append,
+            logger=logger,
+        )
+
+        entries = self._all(logger)
+        buffer = next(e for e in entries if e["type"] == "rolling_buffer_capture")
+        event = next(e for e in entries if e["type"] == "trigger_event")
+        assert buffer["trigger_id"] == event["trigger_id"] == delivered[0].trigger_id == 1
+        assert buffer["sample_rate_hz"] == 30000 and buffer["sample_count"] == 16
+        assert buffer["ball_timestamp_ms"] is None
+        assert buffer["ball_timestamp_source"] == "none"
+
+    def test_rejections_and_the_accepted_capture_get_increasing_ids(self, monkeypatch, tmp_path):
+        from openflight.rolling_buffer import RollingBufferMonitor, monitor as monitor_module
+
+        logger = self._real_logger(tmp_path)
+        monitor = RollingBufferMonitor(port=None, trigger_type="sound")
+        rejected = IQCapture(
+            sample_time=1.0, trigger_time=1.1, i_samples=[2048] * 16, q_samples=[1] * 16
+        )
+        accepted = IQCapture(
+            sample_time=2.0, trigger_time=2.1, i_samples=[7] * 16, q_samples=[2048] * 16
+        )
+
+        class Trigger:
+            calls = 0
+
+            def wait_for_trigger(self, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return accepted
+                monitor._running = False
+                return None
+
+            def drain_diagnostics(self):
+                if self.calls != 1:
+                    return []
+                return [
+                    {"accepted": False, "reason": "parse_failed", "response_bytes": 1800},
+                    {"accepted": False, "reason": "no_outbound_speed", "capture": rejected},
+                    {"accepted": True, "reason": "accepted", "response_bytes": 52000},
+                ]
+
+            @staticmethod
+            def reset():
+                return None
+
+        monkeypatch.setattr(monitor_module, "get_session_logger", lambda: logger)
+        monkeypatch.setattr(monitor_module.time, "sleep", lambda _delay: None)
+        monitor.trigger = Trigger()
+        monitor.processor = self._processor(None)
+        monitor._diagnostic_callback = None
+        monitor._running = True
+        monitor._capture_loop()
+
+        entries = self._all(logger)
+        keyed = [
+            (e["type"], e.get("reason"), e["trigger_id"]) for e in entries if "trigger_id" in e
+        ]
+        assert keyed == [
+            ("trigger_event", "parse_failed", 1),
+            ("rejected_capture", "no_outbound_speed", 2),
+            ("trigger_event", "no_outbound_speed", 2),
+            ("failed_capture", "processing_failed", 3),
+            ("trigger_event", "processing_failed", 3),
+        ]
+
+    def test_connect_reports_commanded_power_and_unavailable_readback(self, monkeypatch, tmp_path):
+        from openflight.rolling_buffer import RollingBufferMonitor, monitor as monitor_module
+
+        logger = self._real_logger(tmp_path)
+        monkeypatch.setattr(monitor_module, "get_session_logger", lambda: logger)
+        monitor = RollingBufferMonitor(port=None, trigger_type="sound")
+        radar = MagicMock()
+        radar.commanded_transmit_power = {"level": 3, "command": "P3"}
+        monitor.radar = radar
+
+        monitor.connect()
+
+        entry = self._all(logger)[1]
+        assert entry["type"] == "radar_settings"
+        assert entry["ops243_commanded"]["transmit_power"] == {"level": 3, "command": "P3"}
+        assert entry["ops243_commanded"]["sample_rate_hz"] == 30000
+        assert entry["ops243_readback"] == {
+            "available": False,
+            "transmit_power": None,
+            "reason": "readback_not_implemented",
+        }
+
+
+class _ReplyRadar:
+    """Stands in for the OPS243 serial side: scripted replies, scripted re-arm."""
+
+    def __init__(self, replies, rearm_errors=()):
+        self._replies = list(replies)
+        self._rearm_errors = list(rearm_errors)
+        self.rearm_calls = 0
+        self.on_exhausted = lambda: None
+        self.last_hardware_trigger_first_byte_timestamp = None
+
+    def wait_for_hardware_trigger(self, timeout=30.0, cancel_event=None, on_first_byte=None):
+        if not self._replies:
+            self.on_exhausted()
+            return ""
+        reply = self._replies.pop(0)
+        if reply is None:  # idle timeout: nothing arrived
+            return ""
+        if on_first_byte:
+            on_first_byte()
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def rearm_rolling_buffer(self, *_args, **_kwargs):
+        self.rearm_calls += 1
+        if self._rearm_errors:
+            error = self._rearm_errors.pop(0)
+            if error is not None:
+                raise error
+
+
+class TestEveryObservedReplyGetsOneTriggerEvent:
+    """Real sound trigger, real monitor loop, real JSONL."""
+
+    @staticmethod
+    def _run(monkeypatch, tmp_path, radar):
+        from openflight.rolling_buffer import RollingBufferMonitor, monitor as monitor_module
+        from openflight.session_logger import SessionLogger
+
+        session_logger = SessionLogger(log_dir=tmp_path, enabled=True)
+        session_logger.start_session(mode="rolling-buffer", trigger_type="sound")
+        monkeypatch.setattr(monitor_module, "get_session_logger", lambda: session_logger)
+        monkeypatch.setattr("openflight.session_logger.get_session_logger", lambda: session_logger)
+        monkeypatch.setattr(monitor_module.time, "sleep", lambda _delay: None)
+        monitor = RollingBufferMonitor(port=None, trigger_type="sound")
+        monitor.radar = radar
+        radar.on_exhausted = lambda: setattr(monitor, "_running", False)
+        monitor._diagnostic_callback = None
+        monitor._running = True
+        monitor._capture_loop()
+        path = session_logger.session_path
+        session_logger.end_session()
+        entries = [json.loads(line) for line in path.read_text().strip().split("\n")]
+        return [e for e in entries if e["type"] == "trigger_event"], entries
+
+    def test_two_truncated_replies_with_the_first_rearm_failing(self, monkeypatch, tmp_path):
+        radar = _ReplyRadar(
+            ['{"sample_time": 1.0', '{"sample_time": 2.0'],
+            rearm_errors=[OSError(5, "Input/output error"), None],
+        )
+
+        events, entries = self._run(monkeypatch, tmp_path, radar)
+
+        assert [(e["trigger_id"], e["accepted"], e["reason"]) for e in events] == [
+            (1, False, "parse_failed"),
+            (2, False, "parse_failed"),
+        ]
+        assert radar.rearm_calls == 2
+        assert [e["type"] for e in entries].count("error") == 1  # the re-arm failure is kept
+
+    def test_idle_timeouts_consume_no_id(self, monkeypatch, tmp_path):
+        radar = _ReplyRadar([None, None, '{"sample_time": 1.0', None, '{"sample_time": 2.0'])
+
+        events, _entries = self._run(monkeypatch, tmp_path, radar)
+
+        assert [e["trigger_id"] for e in events] == [1, 2]
+
+    def test_reply_that_dies_mid_read_still_gets_its_event(self, monkeypatch, tmp_path):
+        radar = _ReplyRadar([OSError(5, "Input/output error"), '{"sample_time": 2.0'])
+
+        events, _entries = self._run(monkeypatch, tmp_path, radar)
+
+        assert [(e["trigger_id"], e["accepted"], e["reason"]) for e in events] == [
+            (1, False, "reply_not_completed"),
+            (2, False, "parse_failed"),
+        ]
+
+    def test_parser_exception_still_gets_its_event(self, monkeypatch, tmp_path):
+        from openflight.rolling_buffer import processor as processor_module
+
+        calls = {"n": 0}
+        real = processor_module.RollingBufferProcessor.parse_capture
+
+        def flaky(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("corrupt reply")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(processor_module.RollingBufferProcessor, "parse_capture", flaky)
+        radar = _ReplyRadar(['{"sample_time": 1.0', '{"sample_time": 2.0'])
+
+        events, _entries = self._run(monkeypatch, tmp_path, radar)
+
+        assert [(e["trigger_id"], e["reason"]) for e in events] == [
+            (1, "trigger_error"),
+            (2, "parse_failed"),
+        ]

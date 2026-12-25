@@ -34,6 +34,12 @@ class TriggerStrategy(ABC):
 
     MIN_VALID_OUTBOUND_MPH = 15.0
 
+    # Set by the owner: returns what to attach to a reply when its first byte
+    # arrives (for example its trigger ID). None means nothing is attached.
+    reply_context_source: Optional[Callable[[], Optional[dict]]] = None
+    # {} or a dict while a started reply has not been reported yet, else None.
+    _reply_context: Optional[dict] = None
+
     def __init__(self, pre_trigger_segments: int = 12):
         self._diagnostics: List[dict] = []
         self.pre_trigger_segments = pre_trigger_segments
@@ -89,7 +95,37 @@ class TriggerStrategy(ABC):
             entry["trigger_latency_ms"] = trigger_latency_ms
         if capture is not None:
             entry["capture"] = capture
+        # This entry is the one finalized report for the reply in progress.
+        context, self._reply_context = self._reply_context, None
+        if context:
+            entry.update(context)
         self._diagnostics.append(entry)
+
+    def _begin_reply(self) -> None:
+        """Mark that a radar reply has started arriving (never raises).
+
+        Reserves whatever the owner attaches to a physical trigger, such as
+        its session-scoped ID, at the first byte. From here on exactly one
+        diagnostic must be reported for this reply, whatever happens to it.
+        """
+        self._finalize_unreported_reply("trigger_error")
+        source = self.reply_context_source
+        try:
+            context = source() if source else None
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning("[TRIGGER] Reply context unavailable", exc_info=True)
+            context = None
+        self._reply_context = dict(context) if context else {}
+
+    def _finalize_unreported_reply(self, reason: str) -> None:
+        """Report a started reply that no other path reported (never raises)."""
+        if self._reply_context is None:
+            return
+        try:
+            self._append_diagnostic(accepted=False, reason=reason, response_bytes=0)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning("[TRIGGER] Could not finalize reply", exc_info=True)
+            self._reply_context = None
 
     def _summarize_capture_activity(
         self,
@@ -608,16 +644,42 @@ class SoundTrigger(TriggerStrategy):
             return None
         logger.info("[TRIGGER] Waiting for sound trigger (timeout=%.0fs)...", timeout)
 
-        response = radar.wait_for_hardware_trigger(
-            timeout=timeout,
-            cancel_event=cancel_event,
-            on_first_byte=capture_started_callback,
-        )
+        def on_first_byte() -> None:
+            self._begin_reply()
+            if capture_started_callback:
+                capture_started_callback()
+
+        try:
+            response = radar.wait_for_hardware_trigger(
+                timeout=timeout,
+                cancel_event=cancel_event,
+                on_first_byte=on_first_byte,
+            )
+        except Exception:
+            # A reply that began and then died is still one observed trigger.
+            self._finalize_unreported_reply("reply_not_completed")
+            raise
 
         if not response:
+            self._finalize_unreported_reply("reply_not_completed")
             logger.info("[TRIGGER] Sound trigger timeout — no hardware trigger received")
             return None
 
+        try:
+            return self._handle_reply(radar, processor, response)
+        except Exception:
+            # Whatever failed, including the re-arm after a report was made,
+            # this reply ends with exactly one report.
+            self._finalize_unreported_reply("trigger_error")
+            raise
+
+    def _handle_reply(
+        self,
+        radar: "OPS243Radar",
+        processor: RollingBufferProcessor,
+        response: str,
+    ) -> Optional[IQCapture]:
+        """Parse one complete radar reply and accept or reject it."""
         response_len = len(response)
         logger.info("[TRIGGER] Sound trigger fired, %d bytes received", response_len)
         first_byte_timestamp = getattr(
@@ -641,13 +703,14 @@ class SoundTrigger(TriggerStrategy):
         )
 
         if not capture:
-            radar.rearm_rolling_buffer(self.pre_trigger_segments)
+            # Report first: a failing re-arm must not lose this reply.
             logger.warning("[TRIGGER] Sound trigger parse failed (%d bytes received)", response_len)
             self._append_diagnostic(
                 accepted=False,
                 reason="parse_failed",
                 response_bytes=response_len,
             )
+            radar.rearm_rolling_buffer(self.pre_trigger_segments)
             return None
 
         if first_byte_timestamp is not None and capture.first_byte_timestamp is None:
@@ -660,9 +723,8 @@ class SoundTrigger(TriggerStrategy):
         summary = self._summarize_capture_activity(processor, capture)
 
         if not summary["valid_outbound_count"]:
-            # False trigger: re-arm immediately (no clock sync) so the
-            # next real swing isn't missed.
-            radar.rearm_rolling_buffer(self.pre_trigger_segments)
+            # False trigger: report it, then re-arm immediately (no clock
+            # sync) so the next real swing isn't missed.
             logger.info(
                 "[TRIGGER] Sound trigger rejected — no outbound speed >= %.0f mph "
                 "(peak=%.1f mph, %d readings)",
@@ -677,6 +739,7 @@ class SoundTrigger(TriggerStrategy):
                 response_bytes=response_len,
                 capture=capture,
             )
+            radar.rearm_rolling_buffer(self.pre_trigger_segments)
             return None
 
         # Accepted. Time the shot from what is already known, hand it over at

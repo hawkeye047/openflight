@@ -22,6 +22,26 @@ from .launch_monitor import Shot
 # require a bump. Consumed by offline analysis and (eventually) cloud sync.
 SESSION_FORMAT_VERSION = 2
 
+# Version of the (session_uuid, trigger_id) identity written on trigger,
+# radar buffer, shot, camera and angle records.
+TRIGGER_IDENTITY_VERSION = 1
+IDENTIFIED_ENTRY_TYPES = frozenset(
+    {
+        "session_start",
+        "session_end",
+        "radar_settings",
+        "trigger_event",
+        "rolling_buffer_capture",
+        "rejected_capture",
+        "failed_capture",
+        "shot_detected",
+        "camera_capture",
+        "iwr6843_capture",
+    }
+)
+# Sources under which a ball frame time is a measurement of this capture.
+MEASURED_BALL_TIME_SOURCES = frozenset({"strongest_ball_frame", "closest_speed_frame"})
+
 
 @dataclass
 class SessionMetadata:
@@ -94,6 +114,18 @@ class SessionLogger:
         # corpus) and a write can race end_session() closing the file.
         self._write_lock = threading.Lock()
 
+        # Identity shared by every record of one physical trigger. The pair
+        # (session_uuid, trigger_id) is unique; trigger_id starts at 1 in each
+        # session and only ever increases.
+        self._session_uuid: Optional[str] = None
+        self._trigger_counter = 0
+        self._identity_lock = threading.Lock()
+        # OPS243 settings evidence: what the software commanded, kept apart
+        # from what the radar itself reported back.
+        self._ops243_commanded: Optional[Dict[str, Any]] = None
+        self._ops243_readback: Optional[Dict[str, Any]] = None
+        self._radar_settings_written: Optional[str] = None
+
         # Text of the most recent session-log write error, or None while
         # writes are succeeding. Callers read it to tell the operator.
         self.storage_error: Optional[str] = None
@@ -159,6 +191,11 @@ class SessionLogger:
         # Reset stats
         self._stats = {k: 0 for k in self._stats}
 
+        with self._identity_lock:
+            self._session_uuid = str(uuid.uuid4())
+            self._trigger_counter = 0
+        self._radar_settings_written = None
+
         # Write session start entry
         metadata = SessionMetadata(
             session_id=self._session_id,
@@ -170,12 +207,16 @@ class SessionLogger:
             config=config or {},
             mode=mode,
             trigger_type=trigger_type,
-            session_uuid=str(uuid.uuid4()),
+            session_uuid=self._session_uuid,
             format_version=SESSION_FORMAT_VERSION,
             app_version=__version__,
         )
 
-        self._write_entry("session_start", asdict(metadata))
+        self._write_entry(
+            "session_start",
+            {**asdict(metadata), "trigger_identity_version": TRIGGER_IDENTITY_VERSION},
+        )
+        self._write_radar_settings()
 
         print(f"[SESSION] Started logging: {self._session_path}")
         print(f"[SESSION] Mode: {mode}" + (f" (trigger: {trigger_type})" if trigger_type else ""))
@@ -304,7 +345,10 @@ class SessionLogger:
         if not self._session_file:
             return "closed", None
 
-        line = json.dumps({"ts": datetime.now().isoformat(), "type": entry_type, **data}) + "\n"
+        entry = {"ts": datetime.now().isoformat(), "type": entry_type}
+        if entry_type in IDENTIFIED_ENTRY_TYPES:
+            entry["session_uuid"] = self._session_uuid
+        line = json.dumps({**entry, **data}) + "\n"
 
         with self._write_lock:
             if not self._session_file:
@@ -325,6 +369,72 @@ class SessionLogger:
                 self.storage_error = None
             return "written", None
 
+    @property
+    def session_uuid(self) -> Optional[str]:
+        """UUID of the current session, as written in its session_start."""
+        return self._session_uuid
+
+    def next_trigger_id(self) -> Optional[int]:
+        """Allocate the ID for one physical trigger: 1, 2, 3... per session.
+
+        Called once for each radar reply the trigger layer reports, in the
+        order the replies arrived. Every record about that trigger carries the
+        same ID. Returns None when no session is open, so nothing is numbered
+        outside a session.
+        """
+        with self._identity_lock:
+            if not self.enabled or not self._session_file or self._session_uuid is None:
+                return None
+            self._trigger_counter += 1
+            return self._trigger_counter
+
+    def set_ops243_settings(
+        self,
+        commanded: Optional[Dict[str, Any]],
+        readback: Optional[Dict[str, Any]],
+    ):
+        """Record OPS243 settings evidence and write it to the open session.
+
+        ``commanded`` is what this software sent. ``readback`` is what the
+        radar reported, or a dict with ``available: False`` and a ``reason``.
+        The two are never merged: a commanded value is not proof of the
+        radar's state.
+        """
+        self._ops243_commanded = commanded
+        self._ops243_readback = readback
+        self._write_radar_settings()
+
+    def _write_radar_settings(self):
+        """Write a radar_settings record when the evidence differs from the last one written."""
+        if not self.enabled or (self._ops243_commanded is None and self._ops243_readback is None):
+            return
+        evidence = self._radar_evidence()
+        fingerprint = json.dumps(evidence, sort_keys=True, default=str)
+        if fingerprint == self._radar_settings_written:
+            return
+        status, _error = self._try_write_entry("radar_settings", evidence)
+        if status == "written":
+            self._radar_settings_written = fingerprint
+
+    def _radar_evidence(self, captured: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Settings evidence for a record.
+
+        ``captured`` is the snapshot taken when a buffer was captured and wins
+        over the session's current evidence, which may have changed since.
+        """
+        if isinstance(captured, dict) and "ops243_commanded" in captured:
+            return {
+                "ops243_commanded": captured["ops243_commanded"],
+                "ops243_readback": captured.get("ops243_readback")
+                or {"available": False, "reason": "not_recorded"},
+            }
+        return {
+            "ops243_commanded": self._ops243_commanded
+            or {"available": False, "reason": "not_recorded"},
+            "ops243_readback": self._ops243_readback
+            or {"available": False, "reason": "not_recorded"},
+        }
+
     def log_shot(
         self,
         shot: Shot,
@@ -340,6 +450,7 @@ class SessionLogger:
             data["shot_number"] = self._stats["shots_detected"]
         if pipeline_ms is not None:
             data["pipeline_ms"] = pipeline_ms
+        data["trigger_id"] = getattr(shot, "trigger_id", None)
 
         self._write_entry("shot_detected", data)
 
@@ -352,6 +463,7 @@ class SessionLogger:
         capture_path: Optional[str],
         metadata: Optional[Dict] = None,
         capture_error: Optional[str] = None,
+        trigger_id: Optional[int] = None,
     ):
         """Log a high-speed camera clip saved for offline shot correlation."""
         if not self.enabled:
@@ -360,6 +472,7 @@ class SessionLogger:
         self._write_entry(
             "camera_capture",
             {
+                "trigger_id": trigger_id,
                 "shot_number": shot_number,
                 "shot_timestamp": shot_timestamp,
                 "trigger_timestamp": trigger_timestamp,
@@ -416,6 +529,7 @@ class SessionLogger:
         measurement: Optional[Dict] = None,
         club_path: Optional[Dict] = None,
         temperature_report: Optional[Dict[str, Any]] = None,
+        trigger_id: Optional[int] = None,
     ):
         """Log the TI raw-dump reference and complete LCMF evidence."""
         if not self.enabled:
@@ -423,6 +537,7 @@ class SessionLogger:
         self._write_entry(
             "iwr6843_capture",
             {
+                "trigger_id": trigger_id,
                 "shot_number": shot_number,
                 "shot_timestamp": shot_timestamp,
                 "trigger_timestamp": trigger_timestamp,
@@ -542,6 +657,7 @@ class SessionLogger:
         spin_rpm: Optional[float] = None,
         carry_yards: Optional[float] = None,
         latency_ms: Optional[float] = None,
+        trigger_id: Optional[int] = None,
     ):
         """Log the single enriched event for one physical trigger."""
         if not self.enabled:
@@ -561,6 +677,7 @@ class SessionLogger:
         self._write_entry(
             "trigger_event",
             {
+                "trigger_id": trigger_id,
                 "trigger_type": trigger_type,
                 "accepted": accepted,
                 "reason": reason,
@@ -590,6 +707,9 @@ class SessionLogger:
         q_samples: List[int],
         peak_outbound_mph: float = 0.0,
         response_bytes: int = 0,
+        trigger_id: Optional[int] = None,
+        sample_rate_hz: Optional[int] = None,
+        ops243_evidence: Optional[Dict[str, Any]] = None,
     ):
         """Log the raw I/Q of a trigger rejected as not a shot (a neighbour's
         impact, a practice swing) for offline analysis of the rejection.
@@ -612,6 +732,9 @@ class SessionLogger:
         self._write_entry(
             "rejected_capture",
             {
+                "trigger_id": trigger_id,
+                "sample_rate_hz": sample_rate_hz,
+                **self._radar_evidence(ops243_evidence),
                 "rejected_index": self._stats["rejected_captures_logged"],
                 "trigger_type": trigger_type,
                 "reason": reason,
@@ -640,6 +763,8 @@ class SessionLogger:
         trigger_timestamp: Optional[float] = None,
         trigger_timestamp_source: Optional[str] = None,
         clock_sync_offset_s: Optional[float] = None,
+        trigger_id: Optional[int] = None,
+        ops243_evidence: Optional[Dict[str, Any]] = None,
     ):
         """Log the raw I/Q of an accepted trigger whose processing produced no shot.
 
@@ -668,6 +793,8 @@ class SessionLogger:
         status, _error = self._try_write_entry(
             "failed_capture",
             {
+                "trigger_id": trigger_id,
+                **self._radar_evidence(ops243_evidence),
                 "failed_index": attempt,
                 "trigger_type": trigger_type,
                 "reason": reason,
@@ -744,6 +871,10 @@ class SessionLogger:
         trigger_timestamp_source: Optional[str] = None,
         clock_sync_offset_s: Optional[float] = None,
         post_trigger_duration_ms: Optional[float] = None,
+        trigger_id: Optional[int] = None,
+        sample_rate_hz: Optional[int] = None,
+        ball_timestamp_source: Optional[str] = None,
+        ops243_evidence: Optional[Dict[str, Any]] = None,
     ):
         """
         Log raw rolling buffer capture data for offline analysis.
@@ -812,6 +943,10 @@ class SessionLogger:
         self._write_entry(
             "rolling_buffer_capture",
             {
+                "trigger_id": trigger_id,
+                "sample_rate_hz": sample_rate_hz,
+                "ball_timestamp_source": ball_timestamp_source,
+                **self._radar_evidence(ops243_evidence),
                 "shot_number": shot_number,
                 "sample_time": sample_time,
                 "trigger_time": trigger_time,
@@ -821,7 +956,14 @@ class SessionLogger:
                 "q_samples": q_samples,
                 "ball_speed_mph": ball_speed_mph,
                 "club_speed_mph": club_speed_mph,
-                "ball_timestamp_ms": ball_timestamp_ms,
+                # Unknown stays unknown: a time the processor substituted is
+                # written as null, with the source saying why.
+                "ball_timestamp_ms": (
+                    ball_timestamp_ms
+                    if ball_timestamp_source is None
+                    or ball_timestamp_source in MEASURED_BALL_TIME_SOURCES
+                    else None
+                ),
                 "club_timestamp_ms": club_timestamp_ms,
                 "impact_timestamp_ms": impact_timestamp_ms,
                 "impact_offset_from_trigger_ms": impact_offset_from_trigger_ms,

@@ -2935,6 +2935,7 @@ def _process_iwr6843_angle(shot: Shot) -> float | None:
         if session_log:
             session_log.log_iwr6843_capture(
                 shot_number=_shot_number_for_log(shot, session_log),
+                trigger_id=getattr(shot, "trigger_id", None),
                 shot_timestamp=shot.impact_timestamp,
                 trigger_timestamp=(capture.trigger_timestamp if capture is not None else None),
                 capture_path=(str(capture.path) if capture and capture.path else None),
@@ -3673,6 +3674,7 @@ def _enrich_shot_from_optional_hardware(shot: Shot) -> _ShotEnrichmentResult:
                 if camera_capture is not None:
                     session_log.log_camera_capture(
                         shot_number=shot_number,
+                        trigger_id=getattr(shot, "trigger_id", None),
                         shot_timestamp=shot.impact_timestamp,
                         trigger_timestamp=camera_capture.trigger_timestamp,
                         capture_path=str(camera_capture.path) if camera_capture.path else None,
@@ -3695,6 +3697,7 @@ def _enrich_shot_from_optional_hardware(shot: Shot) -> _ShotEnrichmentResult:
                     missing_reason = _missing_camera_capture_reason(camera_capture_runtime)
                     session_log.log_camera_capture(
                         shot_number=shot_number,
+                        trigger_id=getattr(shot, "trigger_id", None),
                         shot_timestamp=shot.impact_timestamp,
                         trigger_timestamp=None,
                         capture_path=None,

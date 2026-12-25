@@ -55,6 +55,22 @@ Written by `src/openflight/session_logger.py`.
 | `iwr6843_capture` | IWR6843 L3 dump for a shot. |
 | `kld7_buffer` | K-LD7 frame timing and selected angle metadata (deprecated hardware). |
 
+### Trigger identity
+
+Records about one physical trigger share `(session_uuid, trigger_id)`. `session_start` carries the session's UUID and `trigger_identity_version: 1`. `trigger_id` starts at 1 in each session and only increases. In sound-trigger mode it is reserved when the first byte of a radar reply arrives, and that reply always ends in exactly one `trigger_event`, whatever happens to it. An idle timeout with no reply reserves nothing. The hardware and speed triggers have no first-byte callback; their ID is allocated when the trigger reports the reply.
+
+Beyond the usual reasons, a `trigger_event` can carry `reply_not_completed` (the reply began and the read failed or returned nothing), `trigger_error` (an error after the reply arrived and before any other outcome was reported) or `monitor_stopped` (a capture was in hand when the monitor stopped). None of these has a saved buffer.
+
+| Record | Carries |
+| --- | --- |
+| `trigger_event` | Exactly one per `trigger_id`. |
+| `rolling_buffer_capture`, `rejected_capture`, `failed_capture` | At most one per `trigger_id`. A `trigger_id` with an event and no buffer has no saved I/Q. Each also carries `sample_count`, `sample_rate_hz`, `ops243_commanded` and `ops243_readback`. |
+| `shot_detected`, `camera_capture`, `iwr6843_capture` | The `trigger_id` of the swing they belong to. |
+
+`rolling_buffer_capture.ball_timestamp_source` is `strongest_ball_frame`, `closest_speed_frame` or `none`. With `none` the processor found no outbound frame and `ball_timestamp_ms` is `null`.
+
+`radar_settings` is written after `session_start` and whenever the evidence changes: at startup, on a transmit-power change from the config handler, and on reinitialization. `ops243_commanded.transmit_power` records the last command attempt: `{"level": 3, "command": "P3", "status": "sent", "radar_reply_raw": "..."}`. `sent` means every byte was written and a reply was read; `radar_reply_raw` is the radar's uninterpreted reply to that command, cut to 200 characters. Three other statuses each carry `error`, `hardware_state: "unknown"` and `last_sent`, the last command whose bytes all went out: `send_failed` (the write raised), `send_incomplete` (the port reported fewer bytes than the command, for example 1 of 2), and `sent_reply_failed` (every byte was written, then reading the reply raised). Every record also carries `phase` (`write`, `reply` or `complete`), `bytes_expected`, `bytes_written` and `write_verified`, which is false when the port reported no byte count. No command is retried and no status is a readback. On a radar buffer these fields are the snapshot taken when that buffer's reply began arriving, so a later command never changes them. `ops243_readback` is what the radar reported; today it is always `{"available": false, "reason": "readback_not_implemented"}`. The legacy `session_start.config.transmit_power` is unchanged and is neither of these. Records written outside a session, or by an older build, have no `trigger_id`.
+
 A failed write to the session log never stops the capture loop. While writes are failing, `session_end` stats count `write_failures`, the logger prints one `STORAGE ERROR` line, and each published trigger diagnostic carries `storage_error` with the error text until a write succeeds again.
 
 ### Outbound and system

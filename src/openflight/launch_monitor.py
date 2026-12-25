@@ -302,6 +302,9 @@ class Shot:
     )
     spin_axis_deg: Optional[float] = None  # Spin axis tilt: 0=backspin, +right(fade), -left(draw)
     inclinometer: Optional[dict] = None  # Stable enclosure orientation used for this shot
+    # Session-scoped ID of the physical trigger that produced this shot. Written
+    # to the session log beside session_uuid; not part of the websocket payload.
+    trigger_id: Optional[int] = None
 
     @property
     def ball_speed_ms(self) -> float:
