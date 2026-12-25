@@ -1,0 +1,3 @@
+{"at_ms": 0, "delivered": true, "event": "shot_processing", "kind": "event", "level": 1, "payload": {"state": "calculating"}, "seq": 1}
+{"at_ms": 0, "delivered": true, "event": "shot_processing", "kind": "event", "level": 1, "payload": {"state": "failed"}, "seq": 2}
+{"at_ms": 0, "delivered": true, "event": "trigger_diagnostic", "kind": "event", "level": 1, "payload": {"accepted": false, "all_inbound_speeds": [], "all_outbound_speeds": [], "latency_ms": null, "reason": "processing_failed", "response_bytes": 4096, "timestamp": null, "trigger_type": "sound"}, "seq": 3}
