@@ -40,6 +40,12 @@ NEW_KEYS = {"launch_angle_vertical_quality", "ball_speed_correction"}
 AGREEING = ({"two8": 19.6, "four4_path_tdm": 20.5}, {"two8": 2.1, "four4_path_tdm": 1.4})
 ONE_MEASURED = ({"two8": 19.6, "four4_path_tdm": 31.0}, {"two8": 2.1, "four4_path_tdm": None})
 OUTLIER_DROPPED = ({"two8": 19.6, "four4_path_tdm": 31.0}, {"two8": 2.1, "four4_path_tdm": 0.3})
+# Values a radar actually produces: nothing lands on a round number.
+UNROUNDED = (
+    {"two8": 19.6314159, "four4_path_tdm": 20.5127183},
+    {"two8": 2.1, "four4_path_tdm": 1.4},
+)
+UNROUNDED_SPEED_MPH = 100.04321987
 
 
 def lcmf(status, channels=AGREEING, track_speed_mph=101.0):
@@ -64,6 +70,10 @@ def lcmf(status, channels=AGREEING, track_speed_mph=101.0):
 # name -> (measurement factory or marker, withhold flag)
 CASES = {
     "accepted_two_channels": (lambda: lcmf("accepted"), True),
+    "accepted_two_channels_unrounded": (
+        lambda: lcmf("accepted", UNROUNDED, track_speed_mph=101.3377),
+        True,
+    ),
     "accepted_single_channel_one_measured": (lambda: lcmf("accepted", ONE_MEASURED), True),
     "accepted_single_channel_outlier_dropped": (lambda: lcmf("accepted", OUTLIER_DROPPED), True),
     "ops_guided_two_channels": (lambda: lcmf("accepted_ops_guided"), True),
@@ -172,7 +182,7 @@ def _run(monkeypatch):
             )
         monkeypatch.setattr(server_module, "iwr6843_runtime", runtime)
         shot = Shot(
-            ball_speed_mph=100.0,
+            ball_speed_mph=UNROUNDED_SPEED_MPH if name.endswith("_unrounded") else 100.0,
             club_speed_mph=80.0,
             timestamp=datetime(2026, 12, 25, 12, 0, 0),
             impact_timestamp=100.0,
@@ -373,9 +383,11 @@ class TestSpeedCorrectionProvenance:
         for name in CASES:
             shot = run(name)["shot"]
             correction = shot["ball_speed_correction"]
-            assert shot["ball_speed_raw_mph"] == 100.0, name
+            expected_raw = 100.0  # 100.04321987 rounds to the same display value
+            assert shot["ball_speed_raw_mph"] == expected_raw, name
             assert correction["applied"] is True
-            assert correction["radial_mph"] == 100.0
+            # one reading, one representation: an exact match, on every outcome
+            assert correction["radial_mph"] == shot["ball_speed_raw_mph"] == expected_raw, name
             assert correction["launch_angle_deg"] == shot["launch_angle_vertical"]
             assert correction["launch_angle_source"] == shot["launch_angle_vertical_source"]
             assert (correction["ball_distance_ft"], correction["ball_above_radar_ft"]) == (
@@ -433,3 +445,40 @@ class TestCompatibility:
         assert shot["angle_source"] == "radar"
         assert shot["ball_speed_raw_mph"] == 100.0
         assert shot["carry_spin_adjusted"] is not None
+
+
+class TestOneReadingOneRepresentation:
+    """A consumer that compares the event's two radial speeds exactly must not be misled."""
+
+    def test_unrounded_inputs_still_give_one_consistent_event(self, run):
+        shot = run("accepted_two_channels_unrounded")["shot"]
+        correction = shot["ball_speed_correction"]
+        quality = shot["launch_angle_vertical_quality"]
+        assert shot["ball_speed_raw_mph"] == 100.0
+        assert correction["radial_mph"] == shot["ball_speed_raw_mph"]
+        # the launch angle is one unrounded float in all three places
+        assert (
+            shot["launch_angle_vertical"] == quality["angle_deg"] == correction["launch_angle_deg"]
+        )
+        assert shot["launch_angle_vertical"] != round(shot["launch_angle_vertical"], 2)
+        # the evidence of what the runtime compared keeps full precision
+        assert quality["ops_ball_speed_mph"] == UNROUNDED_SPEED_MPH
+        assert shot["launch_angle_vertical_source"] == "radar"
+        assert quality["channel_support"] == "multiple"
+
+    def test_rounding_the_event_does_not_alter_the_shot_object(self, run, monkeypatch):
+        from datetime import datetime as _dt
+
+        shot = Shot(ball_speed_mph=103.1, timestamp=_dt(2026, 12, 25, 12, 0, 0))
+        shot.ball_speed_correction = {"applied": True, "radial_mph": UNROUNDED_SPEED_MPH}
+        assert server_module.shot_to_dict(shot)["ball_speed_correction"]["radial_mph"] == 100.0
+        assert shot.ball_speed_correction["radial_mph"] == UNROUNDED_SPEED_MPH
+
+    def test_no_correction_record_is_left_alone(self):
+        shot = Shot(ball_speed_mph=100.0, timestamp=datetime(2026, 12, 25, 12, 0, 0))
+        assert server_module.shot_to_dict(shot)["ball_speed_correction"] is None
+        shot.ball_speed_correction = {"applied": False, "reason": "disabled"}
+        assert server_module.shot_to_dict(shot)["ball_speed_correction"] == {
+            "applied": False,
+            "reason": "disabled",
+        }

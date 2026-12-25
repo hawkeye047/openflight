@@ -113,14 +113,15 @@ key and value is unchanged, and both fields are `null` when not recorded.
 |---|---|
 | `applied` | Whether the cosine correction ran |
 | `reason` | `disabled` or `no_launch_angle` when it did not |
-| `radial_mph` | The uncorrected OPS reading |
+| `radial_mph` | The uncorrected OPS reading. On the shot event it is rounded exactly like `ball_speed_raw_mph`, so the two are always equal |
 | `launch_angle_deg`, `launch_angle_source` | The angle that corrected the speed and where it came from |
 | `ball_distance_ft`, `ball_above_radar_ft` | The geometry used |
 
 These fields record evidence. They do not change `launch_angle_vertical`, its
 source or confidence, or upstream's `carry_spin_adjusted`. Whether a consumer
 shows a carry is its own decision. Serialized examples for every outcome are
-in `tests/fixtures/radar_quality/`.
+in `tests/fixtures/radar_quality/`. One of them, `accepted_two_channels_unrounded`, uses values that do not
+land on round numbers, as real captures do not.
 
 ## Validation
 

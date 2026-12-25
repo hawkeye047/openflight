@@ -1001,6 +1001,11 @@ def shot_to_dict(shot: Shot) -> dict:
         if data[field] is not None:
             data[field] = round(data[field], digits) if digits is not None else round(data[field])
     data["carry_range"] = [round(value) for value in data["carry_range"]]
+    # The correction's radial speed is the same reading as ball_speed_raw_mph.
+    # Give it the same rounding, so one event never holds two versions of it.
+    correction = data.get("ball_speed_correction")
+    if correction and isinstance(correction.get("radial_mph"), (int, float)):
+        correction["radial_mph"] = round(correction["radial_mph"], 1)
     return data
 
 
