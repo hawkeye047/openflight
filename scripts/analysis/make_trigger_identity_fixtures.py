@@ -99,7 +99,7 @@ def write_session(log_dir: Path, outcomes, seed: int) -> Path:
 
     logger._session_file = Disk()  # pylint: disable=protected-access
     monitor = RollingBufferMonitor(port=None, trigger_type="sound")
-    monitor.radar = _Loose(commanded_transmit_power={"level": 3, "command": "P3"})
+    monitor.radar = _Loose(commanded_transmit_power={"level": 3, "command": "P3", "status": "sent"})
     monitor_module.get_session_logger = lambda: logger
     session_logger_module.get_session_logger = lambda: logger
     monitor_module.time.sleep = lambda _delay: None

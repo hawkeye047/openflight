@@ -1235,7 +1235,11 @@ class TestTriggerIdentityFixtures:
             event = next(e for e in events if e["trigger_id"] == trigger_id)
             assert buffer["sample_count"] == len(buffer["i_samples"]) == 4096
             assert buffer["sample_rate_hz"] == 30000
-            assert buffer["ops243_commanded"]["transmit_power"] == {"level": 3, "command": "P3"}
+            assert buffer["ops243_commanded"]["transmit_power"] == {
+                "level": 3,
+                "command": "P3",
+                "status": "sent",
+            }
             assert buffer["ops243_readback"]["available"] is False
             if buffer["type"] == "rolling_buffer_capture":
                 assert event["accepted"] is True
